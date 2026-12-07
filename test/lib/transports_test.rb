@@ -30,18 +30,33 @@ class TransportsRegistryTest < Minitest::Test
 end
 
 class JetStreamTransportBuildTest < Minitest::Test
-  def test_builds_endpoint_with_group_subject_and_sanitized_durable
+  def test_builds_endpoint_with_group_subject_and_collision_resistant_durable
     built = Rubyists::Leopard::Transports::JetStream.build_endpoint(grouped_endpoint, groups: nested_groups)
 
     assert_equal 'mammal.feline.sound', built.subject
-    assert_equal 'mammal-feline-sound', built.durable
+    assert_equal Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('mammal.feline.sound'), built.durable
     assert_equal [:sync, 5, 1], [built.ack_mode, built.ack_sync_timeout, built.batch]
   end
 
-  def test_derives_durable_name_when_durable_is_true
-    built = Rubyists::Leopard::Transports::JetStream.build_endpoint(endpoint_for(transport_opts: { durable: true }))
+  def test_derived_durables_do_not_collide_for_distinct_subjects
+    dot = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('orders.created')
+    dash = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('orders-created')
+    star = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('events.*')
+    gt = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('events.>')
 
-    assert_equal 'orders-created', built.durable
+    refute_equal dot, dash
+    refute_equal star, gt
+  end
+
+  def test_raises_configuration_error_for_duplicate_durables_in_listener
+    eps = [
+      endpoint_for(name: :a, subject: 'a.1', transport_opts: { durable: 'shared' }),
+      endpoint_for(name: :b, subject: 'b.1', transport_opts: { durable: 'shared' }),
+    ]
+
+    args = { client: Object.new, endpoints: eps, groups: {}, process_message: ->(*_) {}, logger: Object.new }
+
+    assert_raises(Rubyists::Leopard::ConfigurationError) { Rubyists::Leopard::Transports::JetStream.new(**args) }
   end
 
   def test_raises_configuration_error_when_durable_is_false
@@ -56,15 +71,14 @@ class JetStreamTransportBuildTest < Minitest::Test
     end
   end
 
-  def test_merges_top_level_default_options_and_consumer_hashes
-    ep = endpoint_for(transport_opts: { batch: 4, consumer: { max_deliver: 7 } })
+  def test_merges_mixed_string_and_symbol_consumer_keys_with_endpoint_precedence
+    ep = endpoint_for(transport_opts: { batch: 4, consumer: { 'ack_wait' => 1, 'max_deliver' => 7 } })
     defaults = { batch: 2, ack_sync_timeout: 9, consumer: { ack_wait: 45, max_deliver: 3 } }
 
     built = Rubyists::Leopard::Transports::JetStream.build_endpoint(ep, default_options: defaults)
 
-    assert_equal 4, built.batch
-    assert_equal 9, built.ack_sync_timeout
-    assert_equal({ ack_wait: 45, max_deliver: 7 }, built.consumer)
+    assert_equal [4, 9], [built.batch, built.ack_sync_timeout]
+    assert_equal({ ack_wait: 1, max_deliver: 7 }, built.consumer)
   end
 
   private

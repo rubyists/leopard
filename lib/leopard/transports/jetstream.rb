@@ -90,16 +90,16 @@ module Rubyists
           [*group_prefix(gdef[:parent], groups), gdef[:name].to_s]
         end
 
-        # Normalizes an optional consumer config into a hash.
+        # Normalizes an optional consumer config into a symbol-keyed hash.
         #
         # @param consumer [Hash, #to_h, nil] Consumer config object.
         #
-        # @return [Hash] Consumer options hash.
+        # @return [Hash{Symbol => Object}] Symbol-keyed consumer options hash.
         def self.consumer_hash(consumer)
           return {} unless consumer
-          return consumer.to_h if consumer.respond_to?(:to_h)
 
-          consumer
+          hash = consumer.respond_to?(:to_h) ? consumer.to_h : consumer
+          hash.transform_keys(&:to_sym)
         end
 
         # Builds a durable JetStream transport adapter for one Leopard worker.
@@ -130,6 +130,7 @@ module Rubyists
           @consumer_class = consumer_class
           @thread_factory = thread_factory
           @jetstream_endpoints = endpoints.map { |ep| self.class.build_endpoint(ep, groups:, default_options:) }
+          validate_unique_durables!(@jetstream_endpoints)
           @consumer = nil
         end
 
@@ -164,6 +165,25 @@ module Rubyists
         # @return [Array<Hash>] Empty array (Service API saturation slots do not apply to pull consumers).
         def subject_metrics(_worker_index)
           []
+        end
+
+        private
+
+        # Ensures no two JetStream endpoints in the same listener collide on one durable name.
+        #
+        # @param endpoints [Array<NatsJetstreamEndpoint>] Built JetStream endpoints.
+        #
+        # @return [void]
+        # @raise [ConfigurationError] If two endpoints share the same durable name.
+        def validate_unique_durables!(endpoints)
+          seen = {}
+          endpoints.each do |ep|
+            if seen.key?(ep.durable)
+              raise ConfigurationError, "Duplicate JetStream durable name #{ep.durable.inspect} for endpoint #{ep.name}"
+            end
+
+            seen[ep.durable] = ep.name
+          end
         end
       end
     end

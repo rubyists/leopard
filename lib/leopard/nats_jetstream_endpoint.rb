@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest'
 require_relative 'errors'
 
 module Rubyists
@@ -38,17 +39,19 @@ module Rubyists
         validate_explicit_durable!(durable, name)
       end
 
-      # Derives a sanitized NATS durable name from a subject or endpoint name.
+      # Derives a collision-resistant NATS durable name from a subject or endpoint name.
       #
       # @param source [Symbol, String] Source subject or endpoint name.
       #
-      # @return [String] Sanitized durable consumer name.
+      # @return [String] Valid NATS durable consumer name.
       # @raise [ConfigurationError] If no valid characters remain after sanitization.
       def self.derive_durable_name(source)
-        sanitized = source.to_s.gsub(INVALID_DURABLE_CHARS, '-').gsub(/\A-+|-+\z/, '')
+        raw = source.to_s
+        sanitized = raw.gsub(INVALID_DURABLE_CHARS, '-').gsub(/\A-+|-+\z/, '')
         raise ConfigurationError, "Could not derive a valid JetStream durable name from #{source.inspect}" if sanitized.empty?
+        return sanitized if sanitized == raw
 
-        sanitized
+        "#{sanitized}-#{Digest::SHA256.hexdigest(raw)[0, 8]}"
       end
 
       # Validates an explicitly configured durable consumer name.
