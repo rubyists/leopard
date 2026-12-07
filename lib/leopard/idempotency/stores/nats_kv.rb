@@ -8,6 +8,9 @@ module Rubyists
   module Leopard
     # Pluggable idempotency store implementations for {IdempotencyMiddleware}.
     module Idempotency
+      # Raised by pluggable idempotency stores on transient/retryable backend failures.
+      class StoreError < Error; end
+
       # Storage adapters backing {IdempotencyMiddleware}.
       module Stores
         # Default idempotency store backed by NATS JetStream KeyValue (`NATS::KeyValue`).

@@ -163,13 +163,24 @@ class IdempotencyCrashAndRetryIntegrationTest < Minitest::Test
   def test_stale_in_progress_claim_is_recovered_via_cas_takeover
     executions = Queue.new
     names = build_names
-    seed_stale_claim(names, "stale-#{names[:token]}")
+    seed_stale_claim(names, "#{names[:durable]}/stale-#{names[:token]}")
     start_recovery_worker(names, executions)
 
     @jetstream.publish(names[:subject], JSON.generate(recover: true), header: { 'Nats-Msg-Id' => "stale-#{names[:token]}" })
 
     assert_equal 1, pop_event(executions)
     refute_event(executions)
+  end
+
+  def test_independent_consumers_sharing_bucket_each_process_same_event
+    seen = Queue.new
+    names = build_names
+    create_stream(names)
+    start_independent_consumers(names, seen)
+
+    @jetstream.publish(names[:subject], JSON.generate(evt: 1), header: { 'Nats-Msg-Id' => "shared-#{names[:token]}" })
+
+    assert_equal %w[audit billing], [pop_event(seen), pop_event(seen)].sort
   end
 
   private
@@ -230,6 +241,14 @@ class IdempotencyCrashAndRetryIntegrationTest < Minitest::Test
       Dry::Monads::Success(msg.data)
     end
     start_worker(klass, names)
+  end
+
+  def start_independent_consumers(names, seen)
+    %w[billing audit].each do |role|
+      role_names = names.merge(durable: "#{role}_#{names[:token]}", service: "#{names[:service]}#{role.capitalize}")
+      klass = build_listener_class(role_names, transport: :jetstream) { |msg| (seen << role) && Dry::Monads::Success(msg.data) }
+      start_worker(klass, role_names)
+    end
   end
 end
 
