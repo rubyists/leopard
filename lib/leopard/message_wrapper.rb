@@ -9,6 +9,15 @@ module Rubyists
       # Header name used by NATS JetStream for publisher message deduplication.
       MSG_ID_HEADER = 'Nats-Msg-Id'
 
+      # Header name specifying a NATS KV key for durable JetStream replies.
+      REPLY_KEY_HEADER = 'Leopard-Reply-Key'
+
+      # Header name overriding the NATS KV bucket for durable JetStream replies.
+      REPLY_BUCKET_HEADER = 'Leopard-Reply-Bucket'
+
+      # Header name hinting the TTL in seconds when creating a missing reply KV bucket.
+      REPLY_TTL_HEADER = 'Leopard-Reply-TTL'
+
       # @!attribute [r] raw
       #
       # @return [NATS::Message] The original NATS message.
@@ -35,6 +44,27 @@ module Rubyists
       # @return [String, nil] The message ID header value, or `nil` when absent.
       def msg_id
         headers[MSG_ID_HEADER]
+      end
+
+      # Returns the durable JetStream reply KV key (`Leopard-Reply-Key` header), when present.
+      #
+      # @return [String, nil]
+      def reply_key
+        headers[REPLY_KEY_HEADER]
+      end
+
+      # Returns the durable JetStream reply KV bucket override (`Leopard-Reply-Bucket` header), when present.
+      #
+      # @return [String, nil]
+      def reply_bucket
+        headers[REPLY_BUCKET_HEADER]
+      end
+
+      # Returns the durable JetStream reply TTL hint (`Leopard-Reply-TTL` header), when present.
+      #
+      # @return [String, nil]
+      def reply_ttl
+        headers[REPLY_TTL_HEADER]
       end
 
       # Returns JetStream delivery metadata for JetStream messages, or `nil` for non-JetStream messages.
@@ -69,11 +99,16 @@ module Rubyists
 
       # Checks whether an error indicates that a NATS message is not a JetStream delivery.
       #
+      # Also catches `NameError` for `:NotJSMessage` because `nats-pure` 2.5.0 raises an unqualified
+      # `NotJSMessage` constant inside `NATS::JetStream::Msg::AckMethods#parse_metadata`.
+      #
       # @param error [StandardError] The rescued exception.
       #
-      # @return [Boolean] `true` if the error is `NATS::JetStream::Error::NotJSMessage`.
+      # @return [Boolean] `true` if the error indicates a non-JetStream message.
       def not_jetstream_message_error?(error)
-        defined?(NATS::JetStream::Error::NotJSMessage) && error.is_a?(NATS::JetStream::Error::NotJSMessage)
+        return true if defined?(NATS::JetStream::Error::NotJSMessage) && error.is_a?(NATS::JetStream::Error::NotJSMessage)
+
+        error.is_a?(NameError) && error.name == :NotJSMessage
       end
 
       # Parses the raw data from the NATS message.
