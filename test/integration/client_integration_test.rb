@@ -1,0 +1,203 @@
+# frozen_string_literal: true
+
+require 'json'
+require 'securerandom'
+require 'timeout'
+require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/client'
+require Rubyists::Leopard.libroot / 'leopard/nats_api_server'
+
+module ClientIntegrationHelpers
+  NATS_URL = ENV.fetch('LEOPARD_NATS_URL', ENV.fetch('NATS_URI', 'nats://127.0.0.1:4222'))
+  WAIT_TIMEOUT = 5
+
+  private
+
+  def setup_client_context
+    @workers = []
+    @clients = []
+    @streams = []
+    @buckets = []
+    @service_classes = []
+    skip 'NATS JetStream broker not available' unless jetstream_available?
+
+    @admin = NATS.connect(uri: NATS_URL, reconnect: false, connect_timeout: 0.5, max_reconnect_attempts: 0)
+    @jetstream = @admin.jetstream
+  end
+
+  def teardown_client_context
+    @clients.reverse_each(&:close)
+    @workers.reverse_each(&:stop)
+    cleanup_broker_resources
+    @service_classes.reverse_each { |k| remove_service_class(k) }
+    @admin&.close
+  end
+
+  def cleanup_broker_resources
+    return unless @jetstream
+
+    @buckets.reverse_each { |b| delete_kv_bucket(b) }
+    @streams.reverse_each { |s| @jetstream.delete_stream(s) }
+  end
+
+  def jetstream_available?
+    nc = NATS.connect(uri: NATS_URL, reconnect: false, connect_timeout: 0.5, max_reconnect_attempts: 0)
+    nc.jetstream.account_info
+    nc.close
+    true
+  rescue StandardError
+    false
+  end
+
+  def build_names
+    token = SecureRandom.hex(4)
+    {
+      token:, stream: "CLI_#{token}", subject: "leopard_cli.events.#{token}",
+      durable: "cli_consumer_#{token}", bucket: "cli_kv_#{token}", service: "CliService#{token}"
+    }
+  end
+
+  def new_client(**, &)
+    client = Rubyists::Leopard::Client.new(nats_url: NATS_URL, logger: SemanticLogger[:ClientIntegration], **, &)
+    @clients << client
+    client
+  end
+
+  def create_stream(names)
+    @jetstream.add_stream(name: names[:stream], subjects: [names[:subject]])
+    @streams << names[:stream]
+  end
+
+  def delete_kv_bucket(bucket)
+    @jetstream&.delete_key_value(bucket)
+  rescue NATS::JetStream::Error::NotFound
+    nil
+  end
+
+  def remove_service_class(klass)
+    self.class.send(:remove_const, klass.name.split('::').last)
+  rescue NameError
+    nil
+  end
+end
+
+class ClientAutoTransportIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_auto_derives_service_api_and_decodes_success_and_failure_responses
+    names = build_names
+    start_service_api_listener(names)
+    client = new_client
+
+    ok = client.call(names[:subject], { action: 'ok' })
+    err = client.call(names[:subject], { action: 'fail' })
+
+    assert_equal [:service_api, { 'status' => 'good' }], [ok.value!.transport, ok.value!.data]
+    assert_predicate err, :failure?
+    assert_equal '500', err.failure.code
+  end
+
+  def test_end_to_end_exactly_once_with_auto_jetstream_and_idempotency_middleware
+    executions = Queue.new
+    names = build_names
+    msg_id = "pay-#{names[:token]}"
+    start_exactly_once_jetstream_listener(names, executions)
+    summary = send_duplicate_calls(new_client, names[:subject], msg_id)
+
+    assert_equal [:jetstream, false, true], summary
+    assert_equal msg_id, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
+    assert_no_more_events(executions)
+  end
+
+  def test_self_heals_when_subject_migrates_from_service_api_to_jetstream
+    names = build_names
+    worker = start_service_api_listener(names)
+    client = new_client
+
+    outcomes = run_migration_sequence(client, worker, names)
+
+    assert_equal %i[service_api no_responders jetstream], outcomes
+  end
+
+  private
+
+  def run_migration_sequence(client, worker, names)
+    first = client.call(names[:subject], { action: 'ok' })
+    worker.stop
+    @workers.delete(worker)
+    missing = client.call(names[:subject], { during_cutover: true })
+    create_stream(names)
+    second = client.call(names[:subject], { migrated: true })
+    [first.value!.transport, missing.failure.code, second.value!.transport]
+  end
+
+  def start_service_api_listener(names)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.endpoint(:events, subject: names[:subject]) do |msg|
+      next Dry::Monads::Failure('bad request') if msg.data['action'] == 'fail'
+
+      Dry::Monads::Success(status: 'good')
+    end
+    boot_worker(klass, names)
+  end
+
+  def start_exactly_once_jetstream_listener(names, executions)
+    create_stream(names)
+    @buckets << names[:bucket]
+    klass = build_idempotent_js_class(names, executions)
+    boot_worker(klass, names)
+    wait_for_consumer(names)
+  end
+
+  def send_duplicate_calls(client, subject, msg_id)
+    r1, r2 = Array.new(2) { client.call(subject, { amount: 100 }, msg_id:) }
+    [r1.value!.transport, r1.value!.data[:duplicate], r2.value!.data[:duplicate]]
+  end
+
+  def build_idempotent_js_class(names, executions)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    register_service_class(names[:service], klass)
+    klass.transport :jetstream, fetch_timeout: 0.25
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable]) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(msg.data) }
+    klass
+  end
+
+  def register_service_class(name, klass)
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(name, klass)
+    @service_classes << klass
+  end
+
+  def boot_worker(klass, names)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    @workers << worker
+    worker
+  end
+
+  def wait_for_consumer(names)
+    Timeout.timeout(WAIT_TIMEOUT) do
+      loop do
+        @jetstream.consumer_info(names[:stream], names[:durable])
+        return
+      rescue NATS::JetStream::Error::NotFound
+        sleep 0.05
+      end
+    end
+  end
+
+  def assert_no_more_events(queue)
+    Timeout.timeout(0.6) { queue.pop }
+
+    flunk 'expected strictly one execution'
+  rescue Timeout::Error
+    nil
+  end
+end
