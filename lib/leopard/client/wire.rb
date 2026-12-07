@@ -36,6 +36,7 @@ module Rubyists
         # @return [Array(Hash, Hash)] `[merged_headers, extra_publish_options]`.
         def jetstream_publish_args(request)
           extra = (request.options || {}).dup
+          extra.delete(:_reply)
           headers = request.headers.dup
           EXPECTED_HEADER_MAP.each do |opt_key, header_name|
             val = extra.delete(opt_key)
@@ -177,6 +178,28 @@ module Rubyists
               transport: request.transport, subject: request.subject, msg_id: request.msg_id
             ),
           )
+        end
+
+        # Wraps a NATS timeout or transport exception in `Dry::Monads::Failure(ErrorResponse)`.
+        #
+        # @param request [Request] Outbound request.
+        # @param error [Exception] Rescued NATS error.
+        #
+        # @return [Dry::Monads::Failure]
+        def transport_failure(request, error)
+          code = error.is_a?(NATS::Timeout) ? :timeout : :transport_error
+          failure_response(request, code:, description: error.message, raw: error)
+        end
+
+        # Wraps a non-retryable JetStream `APIError` in `Dry::Monads::Failure(ErrorResponse)`.
+        #
+        # @param request [Request] Outbound request.
+        # @param error [NATS::JetStream::Error::APIError] JetStream API error.
+        #
+        # @return [Dry::Monads::Failure]
+        def jetstream_api_failure(request, error)
+          code = (error.err_code || error.code || :jetstream_api_error).to_s
+          failure_response(request, code:, description: error.description || error.message, raw: error)
         end
       end
     end
