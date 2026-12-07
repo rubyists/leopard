@@ -77,6 +77,23 @@ module IdempotencyBrokerHelpers
   rescue NameError
     nil
   end
+
+  def wait_for_kv_reply(bucket, key)
+    Timeout.timeout(WAIT_TIMEOUT) do
+      loop do
+        entry = fetch_kv_entry(bucket, key)
+        return JSON.parse(entry.value) if entry
+
+        sleep 0.05
+      end
+    end
+  end
+
+  def fetch_kv_entry(bucket, key)
+    @jetstream.key_value(bucket).get(key)
+  rescue NATS::KeyValue::BucketNotFoundError, NATS::KeyValue::KeyNotFoundError
+    nil
+  end
 end
 
 module IdempotencyListenerHelpers
@@ -312,5 +329,117 @@ class IdempotencyServiceApiIntegrationTest < Minitest::Test
     Array.new(2) do
       Thread.new { @client.request(names[:subject], JSON.generate(id: 99), header: headers, timeout: WAIT_TIMEOUT) }
     end.each(&:join)
+  end
+end
+
+class IdempotencyDurableReplyIntegrationTest < Minitest::Test
+  include IdempotencyBrokerHelpers
+  include IdempotencyListenerHelpers
+
+  def setup = setup_kv_context
+  def teardown = teardown_kv_context
+
+  def test_replayed_completion_after_crash_populates_durable_kv_reply
+    executions = Queue.new
+    ack_attempts = Queue.new
+    names = build_names
+    reply_bucket = register_reply_bucket("idemp_rep_#{names[:token]}")
+    start_crash_reply_worker(names, executions, ack_attempts)
+
+    reply = publish_and_read(names[:subject], { charge: 50 }, reply_bucket, "cli1.#{names[:token]}")
+
+    assert_equal({ 'status' => 'ok', 'data' => { 'charged' => 50 }, 'headers' => {} }, reply)
+    assert_equal [1, :failed, :acked], [pop_event(executions), pop_event(ack_attempts), pop_event(ack_attempts)]
+    refute_event(executions)
+  end
+
+  def test_retried_caller_with_new_reply_key_receives_cached_idempotent_result
+    executions = Queue.new
+    names = build_names
+    reply_bucket = register_reply_bucket("idemp_rep_#{names[:token]}")
+    start_custom_key_worker(names, executions)
+
+    r1 = publish_and_read(names[:subject], { order_id: 'ord-99', charge: 99 }, reply_bucket, "cli1.#{names[:token]}")
+    r2 = publish_and_read(names[:subject], { order_id: 'ord-99', charge: 99 }, reply_bucket, "cli2.#{names[:token]}")
+
+    expected = { 'status' => 'ok', 'data' => { 'charged' => 99 }, 'headers' => {} }
+
+    assert_equal [expected, expected], [r1, r2]
+    assert_equal 'ord-99', pop_event(executions)
+    refute_event(executions)
+  end
+
+  private
+
+  def register_reply_bucket(name)
+    @buckets << name
+    name
+  end
+
+  def publish_with_reply(subject, payload, msg_id, bucket, key)
+    header = { 'Nats-Msg-Id' => msg_id, 'Leopard-Reply-Bucket' => bucket, 'Leopard-Reply-Key' => key, 'Leopard-Reply-TTL' => '60' }
+    @jetstream.publish(subject, JSON.generate(payload), header:)
+  end
+
+  def publish_and_read(subject, payload, bucket, key)
+    publish_with_reply(subject, payload, "msg-#{key}", bucket, key)
+    wait_for_kv_reply(bucket, key)
+  end
+
+  def start_crash_reply_worker(names, executions, ack_attempts)
+    create_stream(names)
+    klass = build_listener_class(names, transport: :jetstream) do |msg|
+      executions << msg.metadata.num_delivered
+      Dry::Monads::Success(charged: msg.data['charge'])
+    end
+    worker = klass.new
+    install_fail_first_on_success(worker, ack_attempts)
+    worker.setup_worker(nats_url: IdempotencyBrokerHelpers::NATS_URL)
+    wait_for_consumer(names)
+    @workers << worker
+  end
+
+  def install_fail_first_on_success(worker, ack_attempts)
+    state = { failed: false }
+    wrapper_fn = build_fail_once_callback(state, ack_attempts)
+    worker.define_singleton_method(:process_transport_message) do |raw_msg, handler, callbacks|
+      super(raw_msg, handler, callbacks.merge(on_success: ->(w, r) { wrapper_fn.call(callbacks[:on_success], w, r) }))
+    end
+  end
+
+  def build_fail_once_callback(state, ack_attempts)
+    lambda do |orig, wrapper, result|
+      unless state[:failed]
+        state[:failed] = true
+        ack_attempts << :failed
+        raise 'simulated crash before reply write and ack'
+      end
+      orig.call(wrapper, result)
+      ack_attempts << :acked
+    end
+  end
+
+  def start_custom_key_worker(names, executions)
+    create_stream(names)
+    @buckets << names[:bucket]
+    klass = build_custom_key_class(names, executions)
+    start_worker(klass, names)
+  end
+
+  def build_custom_key_class(names, executions)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:IdempotencyIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.use(Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60, key: ->(msg) { msg.data['order_id'] })
+    configure_listener(klass, names, transport: :jetstream, &order_charge_handler(executions))
+    klass
+  end
+
+  def order_charge_handler(executions)
+    lambda do |msg|
+      executions << msg.data['order_id']
+      Dry::Monads::Success(charged: msg.data['charge'])
+    end
   end
 end

@@ -161,14 +161,15 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
 
   def test_writes_failure_reply_only_on_final_delivery
     events = []
-    builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
-    callbacks = builder.callbacks_for(endpoint, max_deliver: 2)
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: 2)
     raw = tracking_raw(events)
 
-    callbacks[:on_failure].call(meta_wrapper(raw, 1), Dry::Monads::Result::Failure.new('retry'))
-    callbacks[:on_failure].call(meta_wrapper(raw, 2), Dry::Monads::Result::Failure.new('final'))
+    [[1, 'retry'], [2, :in_progress], [2, 'final']].each do |attempt, reason|
+      callbacks[:on_failure].call(meta_wrapper(raw, attempt), Dry::Monads::Result::Failure.new(reason))
+    end
 
-    assert_equal %i[nak write_failure nak], events
+    assert_equal %i[nak nak write_failure nak], events
   end
 
   def test_writes_error_reply_before_term
