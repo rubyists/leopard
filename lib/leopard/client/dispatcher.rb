@@ -17,14 +17,16 @@ module Rubyists
         #
         # @param client [Object] Connected `NATS::Client`.
         # @param resolver [TransportResolver, nil] Transport resolver used when `mode` is `:auto`.
+        # @param reply_watcher [ReplyWatcher, nil] Optional durable KV reply watcher for `reply: true` calls.
         # @param mode [Symbol] Requested transport mode (`:auto`, `:service_api`, or `:jetstream`).
         # @param retries [Integer] Number of retries on transient timeout/IO errors.
         # @param retry_delay [Numeric] Delay in seconds between retries.
         #
         # @return [void]
-        def initialize(client:, resolver: nil, mode: :auto, retries: 0, retry_delay: 0.1)
+        def initialize(client:, resolver: nil, reply_watcher: nil, mode: :auto, retries: 0, retry_delay: 0.1) # rubocop:disable Metrics/ParameterLists
           @client = client
           @resolver = resolver
+          @reply_watcher = reply_watcher
           @mode = mode
           @retries = retries
           @retry_delay = retry_delay
@@ -73,7 +75,10 @@ module Rubyists
           when NATS::IO::NoRespondersError then Wire.failure_response(request, code: :no_responders, description: error.message, raw: error)
           when NATS::JetStream::Error::NoStreamResponse
             Wire.failure_response(request, code: :no_stream_response, description: error.message, raw: error)
-          when NATS::JetStream::Error::APIError then handle_jetstream_api_error(request, error, attempt)
+          when NATS::JetStream::Error::APIError
+            return Wire.jetstream_api_failure(request, error) if error.code.to_i < 500
+
+            retry_or_fail(request, :transport_error, error, attempt + 1)
           else retry_or_fail(request, :transport_error, error, attempt + 1)
           end
         end
@@ -84,12 +89,23 @@ module Rubyists
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_jetstream(request)
+          spec = request.options&.[](:_reply)
+          return publish_jetstream_request(request) unless spec && @reply_watcher
+
+          @reply_watcher.with_reply(request, spec) { publish_jetstream_request(request) }
+        end
+
+        # Publishes to JetStream via raw request (`:auto`) or `js.publish`.
+        #
+        # @param request [Request] Outbound JetStream request.
+        #
+        # @return [Dry::Monads::Result]
+        def publish_jetstream_request(request)
           headers, extra = Wire.jetstream_publish_args(request)
           return dispatch_jetstream_auto(request, headers) if @mode == :auto && extra.empty? && @client.respond_to?(:request)
 
-          payload = Wire.serialize(request.payload)
-          ack = @client.jetstream.publish(request.subject, payload, header: headers, timeout: request.timeout, **extra)
-          Wire.pub_ack_success(request, ack)
+          opts = { header: headers, timeout: request.timeout, **extra }
+          Wire.pub_ack_success(request, @client.jetstream.publish(request.subject, Wire.serialize(request.payload), **opts))
         end
 
         # Sends a raw NATS request for `:auto` JetStream calls so non-PubAck Service API cutover replies are normalized cleanly.
@@ -135,8 +151,7 @@ module Rubyists
           request.transport = :service_api
           return Wire.service_error_failure(request, msg, reply_headers) if Wire.service_error?(reply_headers)
 
-          data = body.nil? ? Wire.parse_data(msg.data) : body
-          Wire.success_response(request, data:, headers: reply_headers, raw: msg)
+          Wire.success_response(request, data: body.nil? ? Wire.parse_data(msg.data) : body, headers: reply_headers, raw: msg)
         end
 
         # Sends a Service API request/reply call and decodes normal, error, or zero-gap PubAck replies.
@@ -147,9 +162,7 @@ module Rubyists
         def dispatch_service_api(request)
           msg = @client.request(request.subject, Wire.serialize(request.payload), header: request.headers, timeout: request.timeout)
           headers = msg.header.to_h
-          return Wire.service_error_failure(request, msg, headers) if Wire.service_error?(headers)
-
-          decode_service_api_reply(request, msg, headers)
+          Wire.service_error?(headers) ? Wire.service_error_failure(request, msg, headers) : decode_service_api_reply(request, msg, headers)
         end
 
         # Decodes a non-error Service API reply, normalizing confirmed JetStream PubAcks on zero-gap cutover.
@@ -158,16 +171,26 @@ module Rubyists
         # @param msg [NATS::Msg] Reply message.
         # @param headers [Hash] Reply headers.
         #
-        # @return [Dry::Monads::Success]
+        # @return [Dry::Monads::Result]
         def decode_service_api_reply(request, msg, headers)
           body = Wire.parse_data(msg.data)
-          if @mode == :auto && Wire.pub_ack_payload?(body, headers) &&
-             @resolver&.confirm_jetstream(request.subject, expected_stream: body['stream'])
-            request.transport = :jetstream
-            return Wire.pub_ack_success(request, Wire.build_pub_ack(body))
-          end
+          return Wire.success_response(request, data: body, headers:, raw: msg) unless confirmed_cutover?(request, body, headers)
 
-          Wire.success_response(request, data: body, headers:, raw: msg)
+          request.transport = :jetstream
+          ack = Wire.pub_ack_success(request, Wire.build_pub_ack(body))
+          (spec = request.options&.[](:_reply)) && @reply_watcher ? @reply_watcher.with_reply(request, spec) { ack } : ack
+        end
+
+        # Reports whether a Service API reply is a confirmed JetStream PubAck during an `:auto` cutover.
+        #
+        # @param request [Request] Outbound request.
+        # @param body [Object] Decoded reply body.
+        # @param headers [Hash] Reply headers.
+        #
+        # @return [Boolean]
+        def confirmed_cutover?(request, body, headers)
+          @mode == :auto && Wire.pub_ack_payload?(body, headers) &&
+            @resolver&.confirm_jetstream(request.subject, expected_stream: body['stream']) == true
         end
 
         # Re-resolves a migrated subject with bounded retries and retries dispatch once on the new transport.
@@ -195,25 +218,10 @@ module Rubyists
         def re_resolve_attempt(request, reason, attempt)
           @resolver.re_resolve(request.subject, previous: request.transport, reason:)
         rescue NATS::Timeout, NATS::IO::Error => e
-          code = e.is_a?(NATS::Timeout) ? :timeout : :transport_error
-          return Wire.failure_response(request, code:, description: e.message, raw: e) if attempt >= @retries
+          return Wire.transport_failure(request, e) if attempt >= @retries
 
           sleep(@retry_delay) if @retry_delay.positive?
           re_resolve_attempt(request, reason, attempt + 1)
-        end
-
-        # Routes 5xx JetStream API errors to retries and 4xx precondition/API errors to immediate `Failure`.
-        #
-        # @param request [Request] Outbound request.
-        # @param error [NATS::JetStream::Error::APIError] JetStream API error.
-        # @param attempt [Integer] Zero-based attempt number.
-        #
-        # @return [Dry::Monads::Result]
-        def handle_jetstream_api_error(request, error, attempt)
-          return retry_or_fail(request, :transport_error, error, attempt + 1) if error.code.to_i >= 500
-
-          code = (error.err_code || error.code || :jetstream_api_error).to_s
-          Wire.failure_response(request, code:, description: error.description || error.message, raw: error)
         end
 
         # Retries transient errors up to `@retries` times using the same `Nats-Msg-Id`, or returns `Failure`.

@@ -9,6 +9,7 @@ require_relative 'message_wrapper'
 require_relative 'client/request'
 require_relative 'client/response'
 require_relative 'client/wire'
+require_relative 'client/reply_watcher'
 require_relative 'client/transport_resolver'
 require_relative 'client/dispatcher'
 
@@ -26,6 +27,9 @@ module Rubyists
       # Default NATS connection options for long-running clients (unlimited reconnect attempts).
       DEFAULT_NATS_OPTS = { reconnect: true, max_reconnect_attempts: -1 }.freeze
 
+      # @!attribute [r] client_id
+      #
+      #   @return [String] Unique identifier scoping this client's durable KV reply keys and watchers.
       # @!attribute [r] logger
       #
       #   @return [Object] Logger used for transport resolution and connection lifecycle events.
@@ -35,7 +39,7 @@ module Rubyists
       # @!attribute [r] prefix
       #
       #   @return [String, nil] Optional subject prefix prepended to every call.
-      attr_reader :logger, :middleware, :prefix
+      attr_reader :client_id, :logger, :middleware, :prefix
 
       # Connects a client, yields it to a block, and ensures `#close` on exit.
       #
@@ -65,6 +69,10 @@ module Rubyists
       # @option options [Object] :logger (Rubyists::Leopard.logger) Logger for connection and resolution events.
       # @option options [Array] :middleware ([]) Initial middleware stack.
       # @option options [TransportResolver, nil] :resolver Optional pre-built transport resolver.
+      # @option options [ReplyWatcher, nil] :reply_watcher Optional shared durable KV reply watcher.
+      # @option options [String, nil] :client_id Optional stable client ID for durable KV reply keys.
+      # @option options [String] :reply_bucket ('leopard_replies') Default NATS KV bucket for durable replies.
+      # @option options [Numeric] :reply_ttl (300) Default NATS KV bucket TTL in seconds for durable replies.
       # @yield [self] Optional configuration block (e.g. calling `#use`).
       #
       # @return [void]
@@ -72,8 +80,7 @@ module Rubyists
       def initialize(**options)
         configure_options(options)
         setup_connection(options)
-        resolver_opts = { jetstream: -> { @nc.jetstream }, logger: @logger, resolution_ttl: options.fetch(:resolution_ttl, nil) }
-        @resolver = options[:resolver] || TransportResolver.new(**resolver_opts)
+        setup_collaborators(options)
         yield self if block_given?
       end
 
@@ -85,10 +92,7 @@ module Rubyists
       # @param block [Proc, nil] Optional block for the middleware.
       #
       # @return [self]
-      def use(klass, *args, **kwargs, &block)
-        @middleware << [klass, args, kwargs, block]
-        self
-      end
+      def use(klass, *args, **kwargs, &block) = (@middleware << [klass, args, kwargs, block]) && self
 
       # Returns a scoped client view sharing the connection, cache, and middleware with a nested prefix.
       #
@@ -99,7 +103,8 @@ module Rubyists
         combined = [@prefix, normalize_prefix(sub_prefix)].compact.join('.')
         self.class.new(
           client: @nc, transport: @transport, prefix: combined, headers: @headers, timeout: @timeout,
-          retries: @retries, retry_delay: @retry_delay, logger: @logger, middleware: @middleware, resolver: @resolver
+          retries: @retries, retry_delay: @retry_delay, logger: @logger, middleware: @middleware,
+          resolver: @resolver, reply_watcher: @reply_watcher
         )
       end
 
@@ -111,27 +116,33 @@ module Rubyists
       # @param msg_id [String, nil] Explicit `Nats-Msg-Id` deduplication header (UUID generated when omitted).
       # @param transport [Symbol, String, nil] Optional per-call transport override (`:auto`, `:service_api`, `:jetstream`).
       # @param timeout [Numeric] Per-call timeout in seconds.
+      # @param reply [Boolean, Hash, nil] Set `true` or `{ bucket:, ttl:, key: }` to await a durable KV reply on JetStream.
       # @param options [Hash] Extra transport options (e.g. JetStream publish expectations).
       #
       # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
-      def call(subject, payload = nil, headers: {}, msg_id: nil, transport: nil, timeout: @timeout, **options) # rubocop:disable Metrics/ParameterLists
+      def call(subject, payload = nil, headers: {}, msg_id: nil, transport: nil, timeout: @timeout, reply: nil, **options) # rubocop:disable Metrics/ParameterLists
         full_subject = @prefix ? "#{@prefix}.#{subject}" : subject.to_s
         mode = transport.nil? ? @transport : normalize_transport!(transport)
-        request = build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, options:)
-        run_middleware(request, mode)
+        run_middleware(build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, reply:, options:), mode)
       end
+
+      # Reads a durable JetStream reply directly from NATS KV without needing an active watcher.
+      #
+      # @param msg_id [String] `Nats-Msg-Id` of the original call.
+      #
+      # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
+      def fetch_reply(msg_id, **) = @reply_watcher.fetch(msg_id:, **)
 
       # Clears all cached `subject -> transport` mappings.
       #
       # @return [void]
-      def clear_transport_cache!
-        @resolver.clear!
-      end
+      def clear_transport_cache! = @resolver.clear!
 
-      # Closes the NATS connection if this client owns it (borrowed connections are left open).
+      # Stops owned durable reply watchers and closes the NATS connection if owned by this client.
       #
       # @return [void]
       def close
+        @reply_watcher.stop if @owns_reply_watcher && @reply_watcher
         @nc.close if @owns_connection && @nc && !@nc.closed?
       end
 
@@ -170,21 +181,29 @@ module Rubyists
       #
       # @return [NATS::Client] Connected NATS client.
       def connect_owned_client(nats_url, nats_opts)
-        conn = NATS.connect(nats_url, **DEFAULT_NATS_OPTS, **nats_opts)
-        attach_lifecycle_callbacks(conn)
-        conn
+        NATS.connect(nats_url, **DEFAULT_NATS_OPTS, **nats_opts).tap do |conn|
+          conn.on_disconnect { |reason| @logger.warn 'Leopard client disconnected from NATS', reason: }
+          conn.on_reconnect { @logger.info 'Leopard client reconnected to NATS', uri: conn.uri&.to_s }
+          conn.on_error { |error| @logger.error 'Leopard client NATS error: ', error }
+          conn.on_close { @logger.info 'Leopard client closed NATS connection' }
+        end
       end
 
-      # Attaches SemanticLogger callbacks for disconnect, reconnect, error, and close events.
+      # Initializes transport resolver and durable KV reply watcher collaborators.
       #
-      # @param conn [NATS::Client] Owned NATS client.
+      # @param options [Hash] Constructor options hash.
       #
       # @return [void]
-      def attach_lifecycle_callbacks(conn)
-        conn.on_disconnect { |reason| @logger.warn 'Leopard client disconnected from NATS', reason: }
-        conn.on_reconnect { @logger.info 'Leopard client reconnected to NATS', uri: conn.uri&.to_s }
-        conn.on_error { |error| @logger.error 'Leopard client NATS error: ', error }
-        conn.on_close { @logger.info 'Leopard client closed NATS connection' }
+      def setup_collaborators(options)
+        js = -> { @nc.jetstream }
+        @resolver = options[:resolver] || TransportResolver.new(jetstream: js, logger: @logger, resolution_ttl: options[:resolution_ttl])
+        @owns_reply_watcher = options[:reply_watcher].nil?
+        @reply_watcher = options[:reply_watcher] || ReplyWatcher.new(
+          jetstream: js, logger: @logger, client_id: options[:client_id],
+          default_bucket: options.fetch(:reply_bucket, NatsJetstreamReplyStore::DEFAULT_BUCKET),
+          default_ttl: options.fetch(:reply_ttl, NatsJetstreamReplyStore::DEFAULT_TTL)
+        )
+        @client_id = @reply_watcher.client_id
       end
 
       # Builds a mutable {Request} struct with merged headers and guaranteed `Nats-Msg-Id`.
@@ -195,14 +214,20 @@ module Rubyists
       # @param msg_id [String, nil] Explicit message ID override.
       # @param transport [Symbol] Resolved transport (`:service_api` or `:jetstream`).
       # @param timeout [Numeric] Call timeout in seconds.
+      # @param reply [Boolean, Hash, nil] Durable reply option.
       # @param options [Hash] Extra transport options.
       #
       # @return [Request]
-      def build_request(subject, payload, headers:, msg_id:, transport:, timeout:, options:) # rubocop:disable Metrics/ParameterLists
+      def build_request(subject, payload, headers:, msg_id:, transport:, timeout:, reply:, options:) # rubocop:disable Metrics/ParameterLists
         merged = @headers.merge(headers.transform_keys(&:to_s))
         effective_id = (msg_id || merged[MessageWrapper::MSG_ID_HEADER] || SecureRandom.uuid).to_s
         merged[MessageWrapper::MSG_ID_HEADER] = effective_id
-        Request.new(subject:, payload:, headers: merged, transport:, msg_id: effective_id, timeout:, options:)
+        opts = options.dup
+        if reply
+          opts[:_reply] = @reply_watcher.build_spec(effective_id, reply)
+          ReplyCodec.apply_headers!(merged, opts[:_reply])
+        end
+        Request.new(subject:, payload:, headers: merged, transport:, msg_id: effective_id, timeout:, options: opts)
       end
 
       # Executes the composed client middleware stack around {Dispatcher}.
@@ -212,7 +237,10 @@ module Rubyists
       #
       # @return [Dry::Monads::Result]
       def run_middleware(request, mode)
-        terminal = Dispatcher.new(client: @nc, resolver: @resolver, mode:, retries: @retries, retry_delay: @retry_delay)
+        terminal = Dispatcher.new(
+          client: @nc, resolver: @resolver, reply_watcher: @reply_watcher,
+          mode:, retries: @retries, retry_delay: @retry_delay
+        )
         stack = @middleware.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
           kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
         end
@@ -224,9 +252,7 @@ module Rubyists
       # @param prefix [String, Symbol, nil] Raw prefix.
       #
       # @return [String, nil] Normalized prefix or `nil`.
-      def normalize_prefix(prefix)
-        prefix.to_s.gsub(/\A\.+|\.+\z/, '').then { |val| val.empty? ? nil : val }
-      end
+      def normalize_prefix(prefix) = prefix.to_s.gsub(/\A\.+|\.+\z/, '').then { |val| val.empty? ? nil : val }
 
       # Validates and normalizes a client transport mode.
       #

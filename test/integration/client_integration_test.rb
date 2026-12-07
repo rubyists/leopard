@@ -79,6 +79,17 @@ module ClientIntegrationHelpers
   rescue NameError
     nil
   end
+
+  def wait_for_js_consumer(names)
+    Timeout.timeout(WAIT_TIMEOUT) do
+      loop do
+        @jetstream.consumer_info(names[:stream], names[:durable])
+        return
+      rescue NATS::JetStream::Error::NotFound
+        sleep 0.05
+      end
+    end
+  end
 end
 
 class ClientAutoTransportIntegrationTest < Minitest::Test
@@ -296,5 +307,119 @@ class ClientCutoverAndExpectationsIntegrationTest < Minitest::Test
       executions << msg.data['step']
       Dry::Monads::Success(handled: msg.data['step'])
     end
+  end
+end
+
+class ClientDurableReplyIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_jetstream_durable_reply_returns_handler_result_across_multiple_buckets
+    names = build_names
+    start_js_reply_worker(names) { |msg| Dry::Monads::Success(charged: msg.data['amount']) }
+    outcomes = call_across_two_buckets(new_client, names)
+
+    assert_equal [[:jetstream, { 'charged' => 42 }], [:jetstream, { 'charged' => 84 }]], outcomes
+  end
+
+  def test_jetstream_durable_reply_returns_failure_on_terminal_handler_error
+    names = build_names
+    bucket = register_bucket("cli_reperr_#{names[:token]}")
+    start_js_reply_worker(names) { |_| raise 'insufficient funds' }
+
+    result = new_client.call(names[:subject], { amount: 999 }, reply: { bucket:, ttl: 60 })
+
+    assert_predicate result, :failure?
+    assert_equal ['500', 'insufficient funds'], [result.failure.code, result.failure.description]
+  end
+
+  def test_fetch_reply_recovers_durable_result_from_separate_client_instance
+    names = build_names
+    bucket = register_bucket("cli_fetch_#{names[:token]}")
+    start_js_reply_worker(names) { |msg| Dry::Monads::Success(echo: msg.data['val']) }
+    fetched = call_then_fetch_from_second_client(names, bucket)
+
+    assert_equal({ 'echo' => 'persisted' }, fetched.value!.data)
+  end
+
+  def test_durable_reply_with_idempotency_replays_cached_result_to_second_client
+    executions = Queue.new
+    names = build_names
+    bucket = register_bucket("cli_idem_rep_#{names[:token]}")
+    start_idempotent_reply_worker(names, executions)
+    r1, r2 = call_same_order_from_two_clients(names[:subject], bucket)
+
+    assert_equal [{ 'charged' => 75 }, { 'charged' => 75 }], [r1.value!.data, r2.value!.data]
+    assert_equal 'ord-75', Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
+    assert_empty executions
+  end
+
+  private
+
+  def register_bucket(name)
+    @buckets << name
+    name
+  end
+
+  def call_across_two_buckets(client, names)
+    b1 = register_bucket("cli_rep1_#{names[:token]}")
+    b2 = register_bucket("cli_rep2_#{names[:token]}")
+    [[42, b1], [84, b2]].map do |amount, bucket|
+      res = client.call(names[:subject], { amount: }, reply: { bucket:, ttl: 60 }).value!
+      [res.transport, res.data]
+    end
+  end
+
+  def call_then_fetch_from_second_client(names, bucket)
+    c1 = new_client
+    msg_id = "f-#{names[:token]}"
+    c1.call(names[:subject], { val: 'persisted' }, msg_id:, reply: { bucket:, ttl: 60 })
+    new_client.fetch_reply(msg_id, bucket:, client_id: c1.client_id)
+  end
+
+  def call_same_order_from_two_clients(subject, bucket)
+    payload = { order_id: 'ord-75', amount: 75 }
+    Array.new(2) { new_client.call(subject, payload, reply: { bucket:, ttl: 60 }) }
+  end
+
+  def start_js_reply_worker(names, &)
+    create_stream(names)
+    klass = build_js_service_class(names)
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable], &)
+    boot_js_worker(klass, names)
+  end
+
+  def start_idempotent_reply_worker(names, executions)
+    create_stream(names)
+    @buckets << names[:bucket]
+    klass = build_js_service_class(names)
+    klass.use(Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60, key: ->(msg) { msg.data['order_id'] })
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable], &idempotent_charge_handler(executions))
+    boot_js_worker(klass, names)
+  end
+
+  def build_js_service_class(names)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.transport :jetstream, fetch_timeout: 0.25
+    klass
+  end
+
+  def idempotent_charge_handler(executions)
+    lambda do |msg|
+      executions << msg.data['order_id']
+      Dry::Monads::Success(charged: msg.data['amount'])
+    end
+  end
+
+  def boot_js_worker(klass, names)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    wait_for_js_consumer(names)
+    @workers << worker
   end
 end
