@@ -46,11 +46,7 @@ module Rubyists
         end
       end
 
-      # Builds the terminal application that runs the handler and dispatches transport callbacks.
-      #
-      # Errors raised inside the handler or result validation route to `callbacks[:on_error]`,
-      # whereas errors raised by transport callbacks themselves (such as an `ack_sync` timeout)
-      # propagate directly without triggering `on_error`.
+      # Runs the handler and dispatches its callback; callback errors propagate so `ack_sync` timeouts never trigger `term`.
       #
       # @param handler [Proc] The endpoint handler to execute.
       # @param callbacks [Hash{Symbol => #call}] Transport callbacks keyed by outcome.

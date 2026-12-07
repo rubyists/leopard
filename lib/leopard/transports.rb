@@ -24,11 +24,9 @@ module Rubyists
       # @return [Symbol] The canonical transport key.
       # @raise [ConfigurationError] If the transport identifier is not registered.
       def self.normalize(name)
-        key = name.to_sym
+        key = name.respond_to?(:to_sym) ? name.to_sym : nil
         return key if REGISTRY.key?(key)
 
-        raise ConfigurationError, "Unknown transport: #{name.inspect}. Supported transports: #{REGISTRY.keys.join(', ')}"
-      rescue NoMethodError
         raise ConfigurationError, "Unknown transport: #{name.inspect}. Supported transports: #{REGISTRY.keys.join(', ')}"
       end
 

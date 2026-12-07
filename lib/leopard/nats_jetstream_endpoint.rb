@@ -23,10 +23,7 @@ module Rubyists
       :handler,
       keyword_init: true,
     ) do
-      # Resolves and validates a NATS-safe durable consumer name for an endpoint.
-      #
-      # Durable consumers are required in this version; passing `durable: false` raises
-      # {ConfigurationError} while keeping the option shape open for future non-durable support.
+      # Resolves a NATS-safe durable consumer name; rejects `durable: false` until non-durable consumers are supported.
       #
       # @param name [Symbol, String] Endpoint name.
       # @param subject [Symbol, String, nil] Resolved JetStream subject.

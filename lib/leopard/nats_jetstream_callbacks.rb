@@ -87,11 +87,10 @@ module Rubyists
       # @return [Symbol] `:sync` or `:async`.
       # @raise [ConfigurationError] If `ack_mode` is unsupported.
       def resolve_ack_mode(endpoint)
-        mode = (endpoint.ack_mode || :sync).to_sym
+        raw = endpoint.ack_mode.nil? ? :sync : endpoint.ack_mode
+        mode = raw.respond_to?(:to_sym) ? raw.to_sym : nil
         return mode if ACK_MODES.include?(mode)
 
-        raise ConfigurationError, "Invalid ack_mode: #{endpoint.ack_mode.inspect}. Supported modes: #{ACK_MODES.join(', ')}"
-      rescue NoMethodError
         raise ConfigurationError, "Invalid ack_mode: #{endpoint.ack_mode.inspect}. Supported modes: #{ACK_MODES.join(', ')}"
       end
 

@@ -192,11 +192,7 @@ module Rubyists
         # @return [Array<Array>] Middleware declarations in registration order.
         def middleware = @middleware ||= []
 
-        # Declares or reads the default transport for this listener (`:service_api` or `:jetstream`).
-        #
-        # Defaults to `:service_api` when not declared. Optional keyword arguments supply default
-        # transport options (such as `batch:`, `ack_sync_timeout:`, `in_progress_interval:`, or
-        # `consumer:`) merged into endpoints using this transport.
+        # Declares or reads the default transport (`:service_api` or `:jetstream`) and optional transport defaults.
         #
         # @param name [Symbol, String, nil] Transport name (`:service_api` or `:jetstream`), or `nil` to read.
         # @param options [Hash] Optional default transport options for endpoints in this listener.
@@ -211,10 +207,7 @@ module Rubyists
           config.transport = normalized
         end
 
-        # Define an endpoint for the NATS listener.
-        #
-        # Uses the listener's configured {.transport} (`:service_api` by default) unless overridden
-        # via `transport:`.
+        # Defines an endpoint using the listener's transport unless overridden via `transport:`.
         #
         # @param name [String, Symbol] The name of the endpoint.
         # @param subject [String, Symbol, nil] The NATS subject to listen on. Defaults to the endpoint name.
