@@ -3,7 +3,7 @@
 
 require_relative '../lib/leopard/nats_api_server'
 
-# Example JetStream worker for async event processing with strict exactly-once semantics.
+# Example JetStream worker using top-level transport DSL with ack_sync and lease heartbeating.
 class EventConsumer
   include Rubyists::Leopard::NatsApiServer
 

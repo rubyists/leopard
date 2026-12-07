@@ -13,7 +13,7 @@ minimal DSL for defining endpoints and middleware.
 == Features
 
 * Declarative endpoint definitions with `#endpoint`
-* Pluggable transport layer via `#transport` (`:service_api` default, or `:jetstream` for durable pull consumers with strict exactly-once processing)
+* Pluggable transport layer via `#transport` (`:service_api` default, or `:jetstream` for durable pull consumers with `ack_sync` double-ack and lease heartbeating)
 * Grouping of endpoints with `#group` (supported across both Service API and JetStream transports)
 * Simple concurrency via `#run` with a configurable number of instances
 * JSON aware message wrapper that gracefully handles parse errors and exposes JetStream `msg_id` / `metadata`
@@ -169,9 +169,9 @@ enforced as `explicit`.
 
 {jetstream-consumer-config}
 
-=== Strict Exactly-Once Processing
+=== Hardened JetStream Delivery (Foundation for Exactly-Once)
 
-Leopard's JetStream transport enforces strict consumer-side exactly-once discipline by default:
+Leopard's JetStream transport enforces strict consumer-side delivery and acknowledgment discipline by default:
 
 * **Double-Ack (`ack_sync`) on `Success`:** waits for JetStream server confirmation (timeout via
   `ack_sync_timeout: 5`; opt into async ack only with `ack_mode: :async`)
@@ -183,11 +183,13 @@ Leopard's JetStream transport enforces strict consumer-side exactly-once discipl
   finish before unsubscribing and closing the NATS connection
 * **`nak` on `Failure`** (`nak_delay:` is optional) and **`term` on unhandled exceptions**
 
-For end-to-end exactly-once side effects across worker crashes:
+Full end-to-end exactly-once processing also requires deduplicating side effects across crashes
+between handler execution and `ack_sync`:
 
 * Configure the JetStream stream with a `duplicate_window` (and `retention: :workqueue` where appropriate)
 * Set a deterministic `Nats-Msg-Id` header when publishing
-* Use `msg.msg_id` and `msg.metadata` in a Leopard `use` middleware backed by an idempotency store
+* Pair this transport with an idempotency middleware keyed by `msg.msg_id` / `msg.metadata`
+  (see `documents/idempotency-middleware.adoc` for the upcoming NATS KV idempotency middleware)
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.
