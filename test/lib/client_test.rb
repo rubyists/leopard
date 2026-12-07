@@ -1,0 +1,126 @@
+# frozen_string_literal: true
+
+require 'json'
+require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/client'
+
+class BinaryCodecMiddleware
+  def initialize(app, prefix:)
+    @app = app
+    @prefix = prefix
+  end
+
+  def call(request)
+    request.payload = "#{@prefix}#{JSON.generate(request.payload)}"
+    request.headers['Content-Type'] = 'application/x-protobuf'
+    result = @app.call(request)
+    return result unless result.success?
+
+    Dry::Monads::Success(result.value!.with(data: { decoded: result.value!.raw.data }))
+  end
+end
+
+class LeopardClientTest < Minitest::Test
+  def setup
+    @logger = Object.new
+    @logger.define_singleton_method(:info) { |*, **| nil }
+    @logger.define_singleton_method(:warn) { |*, **| nil }
+    @logger.define_singleton_method(:error) { |*, **| nil }
+  end
+
+  def test_validates_transport_mode
+    assert_raises(Rubyists::Leopard::ConfigurationError) { Rubyists::Leopard::Client.new(client: Object.new, transport: :kafka) }
+  end
+
+  def test_service_api_success_returns_response_and_reuses_msg_id_on_retries
+    seen_headers = []
+    nc = build_retrying_request_client(seen_headers)
+    client = Rubyists::Leopard::Client.new(client: nc, transport: :service_api, retries: 1, retry_delay: 0, logger: @logger)
+
+    result = client.call(:echo, { hello: 'world' })
+
+    assert_predicate result, :success?
+    assert_equal [{ 'ok' => true }, :service_api, seen_headers.first['Nats-Msg-Id']],
+      [result.value!.data, result.value!.transport, seen_headers.last['Nats-Msg-Id']]
+  end
+
+  def test_service_api_error_headers_return_failure_error_response
+    reply = Struct.new(:data, :header).new('{"field":"amount"}', { 'Nats-Service-Error' => 'invalid', 'Nats-Service-Error-Code' => '422' })
+    nc = Object.new
+    nc.define_singleton_method(:request) { |*, **| reply }
+    client = Rubyists::Leopard::Client.new(client: nc, transport: :service_api, logger: @logger)
+
+    result = client.call(:charge, { amount: -1 })
+
+    assert_predicate result, :failure?
+    assert_equal ['422', 'invalid', { 'field' => 'amount' }], [result.failure.code, result.failure.description, result.failure.data]
+  end
+
+  def test_jetstream_publish_returns_success_response_with_pub_ack
+    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 11, duplicate: false)
+    js = Object.new
+    js.define_singleton_method(:publish) { |*, **| ack }
+    nc = Struct.new(:jetstream).new(js)
+    client = Rubyists::Leopard::Client.new(client: nc, transport: :jetstream, logger: @logger)
+
+    result = client.call('orders.created', { id: 1 }, msg_id: 'ord-1')
+
+    assert_predicate result, :success?
+    assert_equal({ stream: 'ORDERS', seq: 11, duplicate: false, msg_id: 'ord-1' }, result.value!.data)
+  end
+
+  def test_client_middleware_transforms_outbound_payload_and_inbound_response
+    sent = {}
+    nc = build_binary_echo_client(sent)
+    client = Rubyists::Leopard::Client.new(client: nc, transport: :service_api, logger: @logger) do |cfg|
+      cfg.use BinaryCodecMiddleware, prefix: 'PROTO:'
+    end
+
+    result = client.call(:decode, { v: 1 })
+
+    assert_equal ['PROTO:{"v":1}', 'application/x-protobuf'], [sent[:payload], sent[:headers]['Content-Type']]
+    assert_equal({ decoded: 'PROTO:{"v":1}' }, result.value!.data)
+  end
+
+  def test_with_prefix_and_borrowed_connection_close_safety
+    closed = false
+    nc = Object.new
+    nc.define_singleton_method(:closed?) { closed }
+    nc.define_singleton_method(:close) { closed = true }
+    client = Rubyists::Leopard::Client.new(client: nc, prefix: 'billing', logger: @logger)
+    scoped = client.with_prefix(:charges)
+
+    assert_equal 'billing.charges', scoped.prefix
+    scoped.close
+    client.close
+
+    refute closed
+  end
+
+  private
+
+  def build_retrying_request_client(seen_headers)
+    attempts = 0
+    nc = Object.new
+    nc.define_singleton_method(:request) do |_sub, _data, header:, timeout:|
+      _ = timeout
+      seen_headers << header.dup
+      attempts += 1
+      raise NATS::Timeout, 'timed out' if attempts == 1
+
+      Struct.new(:data, :header).new('{"ok":true}', {})
+    end
+    nc
+  end
+
+  def build_binary_echo_client(sent)
+    nc = Object.new
+    nc.define_singleton_method(:request) do |_sub, payload, header:, timeout:|
+      _ = timeout
+      sent[:payload] = payload
+      sent[:headers] = header.dup
+      Struct.new(:data, :header).new(payload, { 'Content-Type' => 'application/x-protobuf' })
+    end
+    nc
+  end
+end
