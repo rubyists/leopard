@@ -13,28 +13,28 @@ concurrency model (`instances:`), and graceful shutdown.
 
 Backwards compatibility is preserved:
 
-* `:service_api` remains the default when no `transport` is declared.
+* `:service_api` remains the default when no `transport` is declared
 * `jetstream_endpoint` continues to work, emitting a deprecation notice
-  pointing to `transport :jetstream` with `endpoint`.
+  pointing to `transport :jetstream` with `endpoint`
 * Pure JetStream listeners no longer register an empty NATS Service API
-  service (`$SRV.*`) or require `service_opts:`.
+  service (`$SRV.*`) or require `service_opts:`
 
 == Current Behavior
 
 * `MessageProcessor` already separates middleware, `MessageWrapper`, and
   `Dry::Monads::Result` execution from transport callbacks
-  (`NatsRequestReplyCallbacks` vs `NatsJetstreamCallbacks`).
+  (`NatsRequestReplyCallbacks` vs `NatsJetstreamCallbacks`)
 * `NatsApiServer::WorkerLifecycle` unconditionally registers a NATS Service API
-  service (`@client.services.add`) and `run` requires `service_opts:`.
+  service (`@client.services.add`) and `run` requires `service_opts:`
 * Request/reply (`endpoint`) and JetStream (`jetstream_endpoint`) are separate
-  DSL methods and lifecycle paths rather than a pluggable transport layer.
-* `group` definitions only apply to `endpoint`, not JetStream endpoints.
-* `MetricsServer` reads directly from `@service.endpoints`.
+  DSL methods and lifecycle paths rather than a pluggable transport layer
+* `group` definitions only apply to `endpoint`, not JetStream endpoints
+* `MetricsServer` reads directly from `@service.endpoints`
 * `NatsJetstreamConsumer` uses fire-and-forget `msg.ack`, has no `in_progress`
   heartbeating for long-running handlers, unsubscribes before joining worker
   threads on `#stop`, falls back to `endpoint.durable || endpoint.name` in
   `pull_subscribe` while leaving `consumer_config[:durable_name]` as `nil` when
-  `durable:` is omitted, and ignores `endpoint.stream`.
+  `durable:` is omitted, and ignores `endpoint.stream`
 
 == Public DSL & Backwards Compatibility
 
@@ -103,20 +103,20 @@ end
 ----
 
 * Transport resolution precedence:
-  `endpoint(..., transport:)` > `run`/`setup_worker(..., transport:)` > top-level `transport :...` (class config) > `:service_api`.
+  `endpoint(..., transport:)` > `run`/`setup_worker(..., transport:)` > top-level `transport :...` (class config) > `:service_api`
 
 === Backwards Compatibility
 
 * Existing listeners without a `transport` declaration default to
-  `:service_api` with no behavior change.
+  `:service_api` with no behavior change
 * `jetstream_endpoint(name, **options, &handler)` delegates to
   `endpoint(name, transport: :jetstream, **options, &handler)` and logs a
   deprecation warning advising migration to `transport :jetstream` with
-  `endpoint` (or `endpoint(..., transport: :jetstream)`).
+  `endpoint` (or `endpoint(..., transport: :jetstream)`)
 * `ClassMethods#jetstream_endpoints` remains available and returns JetStream
-  endpoints for existing callers and tests.
+  endpoints for existing callers and tests
 * `service_opts:` defaults to `{}` on `run` so pure JetStream listeners do not
-  need to supply Service API options.
+  need to supply Service API options
 
 == Strict Exactly-Once Processing
 
@@ -128,16 +128,16 @@ end
   waits for JetStream server confirmation that the acknowledgment was recorded,
   preventing silent ack loss across network drops or crashes. If `ack_sync`
   fails or times out, log the error clearly rather than silently swallowing it.
-  Expose `ack_mode: :sync` (default) with `:async` opt-out if explicitly desired.
+  Expose `ack_mode: :sync` (default) with `:async` opt-out if explicitly desired
 . *Explicit Ack Policy (Protected):*
   `ack_policy: 'explicit'` remains locked in `PROTECTED_CONSUMER_KEYS` and
-  cannot be overridden via `consumer:`.
+  cannot be overridden via `consumer:`
 . *Single-Message Pull Default (`batch: 1`):*
   Each worker pulls, processes, and double-acks one message at a time by
   default so no prefetched unacked messages are stranded in memory on crash or
   shutdown. `max_ack_pending` remains configurable via `consumer:` (setting
   `max_ack_pending: 1` enforces strict global single-flight serialization;
-  higher values scale concurrently across `instances:`).
+  higher values scale concurrently across `instances:`)
 . *Automatic `in_progress` Heartbeating (Prevents `ack_wait`-Expiry Duplicates):*
   While `MessageProcessor#process` executes a JetStream message, a lightweight
   per-message heartbeat sends `raw_msg.in_progress` at a safe interval
@@ -145,34 +145,34 @@ end
   disableable with `in_progress_interval: false`). A per-message `Mutex` and
   settled flag serialize `in_progress` ticks against terminal
   `ack_sync`/`nak`/`term`, and the heartbeat thread is always stopped in an
-  `ensure` block.
+  `ensure` block
 . *Drain-First Graceful Shutdown:*
   On `#stop`:
-  .. Set `@running = false` so consumer loops stop initiating new fetches.
+  .. Set `@running = false` so consumer loops stop initiating new fetches
   .. Join consumer threads first so any in-flight handler finishes executing
-     and completes its `ack_sync`.
+     and completes its `ack_sync`
   .. Only after in-flight messages have settled, unsubscribe pull subscriptions
-     and close `@client`.
+     and close `@client`
 . *Durable-Only by Default (Open for Future Non-Durable Extension):*
   JetStream endpoints are always durable in this iteration:
   * `durable:` omitted or `true` derives a deterministic, NATS-safe durable
     name from the resolved subject/name (sanitizing disallowed characters `.`,
-    `*`, `>`, `/`, `\`, whitespace to `-`).
+    `*`, `>`, `/`, `\`, whitespace to `-`)
   * `durable: 'custom-name'` uses the explicit durable name (validated as a
-    non-empty string).
+    non-empty string)
   * `durable: false` raises `Rubyists::Leopard::ConfigurationError` stating
     that non-durable consumers are not yet supported, reserving the option
-    surface for future ephemeral consumer support without breaking changes.
+    surface for future ephemeral consumer support without breaking changes
   * Both `pull_subscribe` and `consumer_config[:durable_name]` use the exact
-    same resolved durable name.
+    same resolved durable name
   * Subscription creation is isolated behind a consumer-mode dispatch point
     (e.g. `build_durable_subscription`) so a non-durable strategy can be added
-    cleanly later.
+    cleanly later
   * Nested `group:` hierarchies resolve into dot-separated JetStream subjects
     (e.g. `group :mammal` -> `group :feline` -> `endpoint :sound` resolves to
-    `mammal.feline.sound`).
+    `mammal.feline.sound`)
   * `stream:` is passed to `pull_subscribe` only when explicitly provided; when
-    omitted (`nil`), `nats-pure` resolves the stream from the subject.
+    omitted (`nil`), `nats-pure` resolves the stream from the subject
 
 === Application-Boundary Deduplication Support
 
@@ -192,12 +192,12 @@ To support this cleanly via the same `use` middleware stack:
   ** `msg_id` (`headers['Nats-Msg-Id']`)
   ** `metadata` (`raw.metadata` when `raw.respond_to?(:metadata)`)
 * Document the broker/publisher checklist in `Readme.adoc`:
-  ** Publishers attach a deterministic `Nats-Msg-Id` header.
+  ** Publishers attach a deterministic `Nats-Msg-Id` header
   ** Streams configure `duplicate_window` (and `retention: :workqueue` when
-     appropriate for single-consumer work queues).
+     appropriate for single-consumer work queues)
   ** Applications can add an idempotency middleware using `wrapper.msg_id` or
      `wrapper.metadata.sequence.stream` backed by their datastore (DB unique
-     constraint, NATS KV, or Redis).
+     constraint, NATS KV, or Redis)
 
 == Architecture & File Plan
 
@@ -206,63 +206,63 @@ To support this cleanly via the same `use` middleware stack:
 * `lib/leopard/transports.rb`:
   Transport registry (`Transports.fetch(:service_api | :jetstream)`),
   normalizing symbols/strings and raising `ConfigurationError` on unknown
-  transports.
+  transports
 * `lib/leopard/transports/service_api.rb`:
   Encapsulates `@client.services.add`, nested groups, Service API endpoint
   registration (`NatsRequestReplyCallbacks`), `#start`, `#stop`, and
-  `#subject_metrics(worker_index)`.
+  `#subject_metrics(worker_index)`
 * `lib/leopard/transports/jetstream.rb`:
   Translates unified endpoints (resolving group prefixes, merging top-level
   transport defaults, validating/sanitizing durable names) into
   `NatsJetstreamEndpoint`s and manages `NatsJetstreamConsumer` via `#start`,
-  `#stop`, and `#subject_metrics(worker_index)`.
+  `#stop`, and `#subject_metrics(worker_index)`
 * `lib/leopard/nats_jetstream_heartbeat.rb`:
   Manages the per-message `in_progress` heartbeat loop and terminal-ack
-  synchronization (`Mutex` + settled flag).
+  synchronization (`Mutex` + settled flag)
 
 === Modified Files
 
 * `lib/leopard.rb`:
-  Require the new transport and heartbeat files.
+  Require the new transport and heartbeat files
 * `lib/leopard/nats_api_server.rb`:
   ** Add top-level `transport(name = nil, **defaults)` DSL method backed by
      `Dry::Configurable` settings (`:transport` defaulting to `:service_api`,
-     `:transport_options` defaulting to `{}`).
+     `:transport_options` defaulting to `{}`)
   ** Extend `Endpoint` and `endpoint(...)` to accept `transport: nil` and
      JetStream options (`stream:`, `durable:`, `consumer:`, `batch:`,
      `fetch_timeout:`, `nak_delay:`, `ack_mode:`, `ack_sync_timeout:`,
-     `in_progress_interval:`).
+     `in_progress_interval:`)
   ** Keep `jetstream_endpoint` as a deprecated wrapper delegating to
-     `endpoint(..., transport: :jetstream, ...)`.
+     `endpoint(..., transport: :jetstream, ...)`
   ** Make `service_opts: {}` optional on `run` and accept `transport: nil` on
-     `run`, `setup_worker`, and `setup_worker!`.
+     `run`, `setup_worker`, and `setup_worker!`
   ** Refactor `WorkerLifecycle` to partition endpoints by resolved transport,
      start only active transports (skipping `@client.services.add` when no
      `:service_api` endpoints exist), and drain/stop all active transports
-     before closing `@client`.
+     before closing `@client`
 * `lib/leopard/nats_jetstream_endpoint.rb`:
   Add `ack_mode`, `ack_sync_timeout`, and `in_progress_interval` fields (strict
   defaults: `ack_mode: :sync`, `ack_sync_timeout: 5`,
-  `in_progress_interval: nil` auto-derived from `ack_wait / 2`).
+  `in_progress_interval: nil` auto-derived from `ack_wait / 2`)
 * `lib/leopard/nats_jetstream_callbacks.rb`:
   Default `Success` to `ack_sync`, coordinate terminal acks with the
-  per-message heartbeat guard, and log/surface `ack_sync` failures cleanly.
+  per-message heartbeat guard, and log/surface `ack_sync` failures cleanly
 * `lib/leopard/nats_jetstream_consumer.rb`:
   ** Use consistent resolved/sanitized durable names in both `pull_subscribe`
-     and `consumer_config[:durable_name]`.
+     and `consumer_config[:durable_name]`
   ** Reject `durable: false` with `ConfigurationError`; isolate subscription
-     building for future non-durable extension.
-  ** Pass `stream:` to `pull_subscribe` only when non-nil.
-  ** Wrap per-message processing with `NatsJetstreamHeartbeat`.
-  ** Drain-first `#stop`: stop loop -> join threads -> unsubscribe.
+     building for future non-durable extension
+  ** Pass `stream:` to `pull_subscribe` only when non-nil
+  ** Wrap per-message processing with `NatsJetstreamHeartbeat`
+  ** Drain-first `#stop`: stop loop -> join threads -> unsubscribe
 * `lib/leopard/message_wrapper.rb`:
-  Add `msg_id` and `metadata` helper readers.
+  Add `msg_id` and `metadata` helper readers
 * `lib/leopard/metrics_server.rb`:
   Collect subject metrics via worker `@transports` (keeping `@service` fallback
-  for existing mocks/tests) and safely handle JetStream-only workers.
+  for existing mocks/tests) and safely handle JetStream-only workers
 * `Readme.adoc` & `examples/jetstream_endpoint.rb`:
   Document top-level `transport :jetstream`, `jetstream_endpoint` deprecation,
-  and the exactly-once guarantees and broker/publisher checklist.
+  and the exactly-once guarantees and broker/publisher checklist
 
 == Verification Plan
 
@@ -270,56 +270,56 @@ To support this cleanly via the same `use` middleware stack:
 
 * `test/lib/transports_test.rb` (new):
   ** Registry resolution (`:service_api`, `'service_api'`, `:jetstream`,
-     `'jetstream'`) and `ConfigurationError` on unknown transports.
-  ** `Transports::ServiceApi` lifecycle and metrics.
+     `'jetstream'`) and `ConfigurationError` on unknown transports
+  ** `Transports::ServiceApi` lifecycle and metrics
   ** `Transports::JetStream` group-prefix subject resolution, durable name
      derivation/sanitization (`durable:` omitted or `true`, explicit string,
      `durable: false` raising `ConfigurationError`), top-level default merging,
-     and optional `stream:` pass-through.
+     and optional `stream:` pass-through
 * `test/lib/nats_jetstream_heartbeat_test.rb` (new):
-  ** Periodically sends `in_progress` during slow handler execution.
+  ** Periodically sends `in_progress` during slow handler execution
   ** Stops cleanly in `ensure` and never sends `in_progress` after terminal
-     `ack_sync`/`nak`/`term`.
+     `ack_sync`/`nak`/`term`
   ** Interval auto-derivation from `consumer[:ack_wait]` (and default 30s) plus
-     opt-out (`in_progress_interval: false`).
+     opt-out (`in_progress_interval: false`)
 * `test/lib/nats_jetstream_callbacks_test.rb` (new):
-  ** `Success` calls `ack_sync` by default and `ack` when `ack_mode: :async`.
-  ** `Failure` logs and calls `nak` (with/without `nak_delay:`).
-  ** Unhandled error logs and calls `term`.
-  ** `ack_sync` failures are logged and not silently swallowed.
+  ** `Success` calls `ack_sync` by default and `ack` when `ack_mode: :async`
+  ** `Failure` logs and calls `nak` (with/without `nak_delay:`)
+  ** Unhandled error logs and calls `term`
+  ** `ack_sync` failures are logged and not silently swallowed
 * `test/lib/nats_jetstream_consumer_test.rb` (updated):
   ** `consumer_config[:durable_name]` matches resolved durable name when
-     `durable:` is omitted or `true`.
-  ** `pull_subscribe` passes `stream:` when set and omits it when `nil`.
-  ** `#stop` joins consumer threads before unsubscribing.
+     `durable:` is omitted or `true`
+  ** `pull_subscribe` passes `stream:` when set and omits it when `nil`
+  ** `#stop` joins consumer threads before unsubscribing
 * `test/lib/nats_api_server.rb` (updated):
-  ** Default transport is `:service_api`.
+  ** Default transport is `:service_api`
   ** Top-level `transport :jetstream` switches all `endpoint` definitions to
-     JetStream and skips `@client.services.add`.
+     JetStream and skips `@client.services.add`
   ** Transport precedence: endpoint `transport:` > `setup_worker(transport:)` >
-     top-level `transport` > `:service_api`.
+     top-level `transport` > `:service_api`
   ** `jetstream_endpoint` emits a deprecation warning and still registers a
-     working JetStream endpoint.
-  ** Identical middleware chain runs for both `:service_api` and `:jetstream`.
-  ** Metrics server works for both Service API and JetStream-only workers.
+     working JetStream endpoint
+  ** Identical middleware chain runs for both `:service_api` and `:jetstream`
+  ** Metrics server works for both Service API and JetStream-only workers
 
 === Integration Tests (`test/integration/nats_jetstream_integration_test.rb`)
 
 . Top-level `transport :jetstream` with `endpoint` and middleware processes
-  messages via `ack_sync` without registering a Service API service (`$SRV.*`).
+  messages via `ack_sync` without registering a Service API service (`$SRV.*`)
 . Same listener class with shared middleware runs as Service API by default and
-  as durable JetStream when started with `transport: :jetstream`.
+  as durable JetStream when started with `transport: :jetstream`
 . Slow handler exceeding `ack_wait` (e.g. `ack_wait: 1`, handler sleeps `1.6s`)
   stays in-progress via heartbeat and is delivered strictly once
-  (`num_delivered == 1`).
+  (`num_delivered == 1`)
 . Graceful shutdown during an in-flight handler drains and completes `ack_sync`
-  so a subsequent worker on the same durable receives zero redeliveries.
+  so a subsequent worker on the same durable receives zero redeliveries
 . Duplicate publish with the same `Nats-Msg-Id` is deduplicated and processed
-  strictly once.
+  strictly once
 . Grouped `endpoint` (`group :mammal` -> `group :feline`) on `:jetstream`
-  consumes on `mammal.feline.<endpoint>`.
+  consumes on `mammal.feline.<endpoint>`
 . Deprecated `jetstream_endpoint` emits a deprecation notice and continues
-  working end-to-end.
+  working end-to-end
 
 === CI Checks
 
@@ -331,19 +331,19 @@ To support this cleanly via the same `use` middleware stack:
 == Acceptance Criteria
 
 * Existing Service API listeners work with zero changes and default to
-  `:service_api`.
+  `:service_api`
 * A listener can declare `transport :jetstream` at the top level of its DSL
   (or pass `transport: :jetstream` per-endpoint / at runtime) to use durable
-  JetStream pull consumers instead of Service API endpoints.
+  JetStream pull consumers instead of Service API endpoints
 * Pure JetStream listeners do not register a NATS Service API service and do
-  not require `service_opts:`.
+  not require `service_opts:`
 * Both transports run the same middleware stack, `MessageWrapper`, `group`
-  resolution, and `Dry::Monads::Result` handler semantics.
+  resolution, and `Dry::Monads::Result` handler semantics
 * JetStream processing defaults to durable consumers with strict exactly-once
   consumer discipline (`ack_policy: 'explicit'`, `ack_sync` double-ack,
   `batch: 1`, synchronized `in_progress` heartbeating, and drain-first
   shutdown), while leaving consumer creation cleanly extensible for future
-  non-durable support.
-* `jetstream_endpoint` remains functional with a clear deprecation notice.
+  non-durable support
+* `jetstream_endpoint` remains functional with a clear deprecation notice
 * `bundle exec rake ci` passes with zero RuboCop offenses and 100% YARD
-  documentation coverage.
+  documentation coverage
