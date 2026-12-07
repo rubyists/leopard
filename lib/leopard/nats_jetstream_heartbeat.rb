@@ -8,18 +8,21 @@ module Rubyists
       # Default JetStream consumer `ack_wait` in seconds when not explicitly configured.
       DEFAULT_ACK_WAIT = 30
 
-      # Resolves the heartbeat interval in seconds for an endpoint, or `nil` when disabled.
+      # Resolves the heartbeat interval in seconds for an endpoint, preferring the bound consumer's `ack_wait`.
       #
       # @param endpoint [NatsJetstreamEndpoint] Endpoint configuration to inspect.
+      # @param ack_wait [Numeric, nil] Actual `ack_wait` in seconds from the bound JetStream consumer, when available.
       #
       # @return [Float, nil] Interval in seconds between `in_progress` signals, or `nil` if disabled.
-      # @raise [ConfigurationError] If `in_progress_interval` is neither `nil`, `false`, nor a positive number.
-      def self.interval_for(endpoint)
+      # @raise [ConfigurationError] If `in_progress_interval` is invalid or `>= ack_wait`.
+      def self.interval_for(endpoint, ack_wait: nil)
         configured = endpoint.in_progress_interval
         return nil if configured == false
-        return validate_interval!(configured) unless configured.nil?
 
-        ack_wait_for(endpoint) / 2.0
+        effective_ack_wait = positive_number(ack_wait) || ack_wait_for(endpoint)
+        return validate_explicit_interval!(configured, effective_ack_wait, endpoint.name) unless configured.nil?
+
+        effective_ack_wait / 2.0
       end
 
       # Extracts the configured `ack_wait` in seconds for an endpoint, falling back to {DEFAULT_ACK_WAIT}.
@@ -29,20 +32,33 @@ module Rubyists
       # @return [Numeric] Effective `ack_wait` duration in seconds.
       def self.ack_wait_for(endpoint)
         opts = endpoint.consumer.respond_to?(:to_h) ? endpoint.consumer.to_h : (endpoint.consumer || {})
-        ack_wait = opts[:ack_wait] || opts['ack_wait'] || DEFAULT_ACK_WAIT
-        ack_wait.positive? ? ack_wait : DEFAULT_ACK_WAIT
+        positive_number(opts[:ack_wait] || opts['ack_wait']) || DEFAULT_ACK_WAIT
       end
 
-      # Validates an explicit heartbeat interval value.
+      # Validates an explicit heartbeat interval and ensures it is strictly less than `ack_wait`.
       #
       # @param value [Object] Candidate interval value.
+      # @param ack_wait [Numeric] Effective `ack_wait` in seconds.
+      # @param endpoint_name [Symbol, String] Endpoint name for error reporting.
       #
       # @return [Float] Validated positive interval in seconds.
-      # @raise [ConfigurationError] If the interval is not a positive number.
-      def self.validate_interval!(value)
-        return value.to_f if value.is_a?(Numeric) && value.positive?
+      # @raise [ConfigurationError] If the interval is non-positive or not shorter than `ack_wait`.
+      def self.validate_explicit_interval!(value, ack_wait, endpoint_name)
+        interval = positive_number(value)
+        raise ConfigurationError, "Invalid in_progress_interval: #{value.inspect}. Expected a positive number or false." unless interval
+        return interval if interval < ack_wait
 
-        raise ConfigurationError, "Invalid in_progress_interval: #{value.inspect}. Expected a positive number or false."
+        raise ConfigurationError,
+          "in_progress_interval (#{interval}s) must be less than ack_wait (#{ack_wait}s) for endpoint #{endpoint_name}"
+      end
+
+      # Returns `value.to_f` when `value` is a positive `Numeric`, otherwise `nil`.
+      #
+      # @param value [Object] Candidate numeric duration.
+      #
+      # @return [Float, nil]
+      def self.positive_number(value)
+        value.is_a?(Numeric) && value.positive? ? value.to_f : nil
       end
 
       # Builds a heartbeat controller for a single in-flight JetStream message.

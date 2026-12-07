@@ -25,6 +25,20 @@ class NatsJetstreamHeartbeatTest < Minitest::Test
     assert_nil Rubyists::Leopard::NatsJetstreamHeartbeat.interval_for(disabled)
   end
 
+  def test_interval_for_prefers_bound_consumer_ack_wait
+    endpoint = Rubyists::Leopard::NatsJetstreamEndpoint.new(name: :events)
+
+    assert_in_delta 0.5, Rubyists::Leopard::NatsJetstreamHeartbeat.interval_for(endpoint, ack_wait: 1)
+  end
+
+  def test_interval_for_rejects_explicit_interval_not_shorter_than_ack_wait
+    endpoint = Rubyists::Leopard::NatsJetstreamEndpoint.new(name: :events, in_progress_interval: 2)
+
+    assert_raises(Rubyists::Leopard::ConfigurationError) do
+      Rubyists::Leopard::NatsJetstreamHeartbeat.interval_for(endpoint, ack_wait: 1)
+    end
+  end
+
   def test_interval_for_rejects_non_positive_or_invalid_values
     zero = Rubyists::Leopard::NatsJetstreamEndpoint.new(name: :events, in_progress_interval: 0)
     negative = Rubyists::Leopard::NatsJetstreamEndpoint.new(name: :events, in_progress_interval: -1)

@@ -45,12 +45,15 @@ module Rubyists
         @running = false
       end
 
-      # Starts one pull-consumer loop per configured endpoint.
+      # Starts one pull-consumer loop per configured endpoint, cleaning up on partial startup failure.
       #
       # @return [void]
       def start
         @running = true
         @endpoints.each { |endpoint| start_endpoint(endpoint) }
+      rescue StandardError
+        stop
+        raise
       end
 
       # Drains in-flight messages by stopping new fetches, waiting for active consumer threads
@@ -61,41 +64,36 @@ module Rubyists
         @running = false
         threads.each(&:join)
         subscriptions.each(&:unsubscribe)
+        threads.clear
+        subscriptions.clear
       end
 
       private
 
-      # Starts a consumer loop for one endpoint.
+      # Starts a consumer loop for one endpoint using its bound consumer's `ack_wait`.
       #
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration to consume.
       #
       # @return [void]
       def start_endpoint(endpoint)
         subscription = build_subscription(endpoint)
+        interval = @heartbeat_class.interval_for(endpoint, ack_wait: bound_ack_wait(subscription))
         subscriptions << subscription
-        threads << @thread_factory.new { consume_endpoint(subscription, endpoint) }
+        threads << @thread_factory.new { consume_endpoint(subscription, endpoint, interval) }
       rescue StandardError => e
+        subscription&.unsubscribe unless subscriptions.include?(subscription)
         @logger.error "JetStream endpoint #{endpoint.name} failed to start: ", e
         raise
       end
 
-      # Creates a pull subscription for the endpoint (durable-only for now; isolated for future consumer modes).
+      # Creates a durable pull subscription (isolated here for future non-durable consumer modes).
       #
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration to subscribe to.
       #
       # @return [Object] The JetStream pull subscription.
       def build_subscription(endpoint)
-        build_durable_subscription(endpoint)
-      end
-
-      # Creates a durable pull subscription for an endpoint, resolving the stream from the subject when omitted.
-      #
-      # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration to subscribe to.
-      #
-      # @return [Object] The JetStream pull subscription.
-      def build_durable_subscription(endpoint)
-        durable = resolved_durable_name(endpoint)
-        subject = resolved_subject(endpoint)
+        durable = NatsJetstreamEndpoint.resolve_durable_name(name: endpoint.name, subject: endpoint.subject, durable: endpoint.durable)
+        subject = (endpoint.subject || endpoint.name).to_s
         config = consumer_config(endpoint)
         return subscribe_explicit_stream(endpoint.stream, subject, durable, config) if endpoint.stream
 
@@ -111,39 +109,23 @@ module Rubyists
       #
       # @return [Object] The JetStream pull subscription.
       def subscribe_explicit_stream(stream, subject, durable, config)
-        ensure_consumer(stream, durable, config)
+        begin
+          @jetstream.consumer_info(stream, durable)
+        rescue NATS::JetStream::Error::NotFound
+          @jetstream.add_consumer(stream, config)
+        end
         @jetstream.pull_subscribe(subject, durable, stream:)
       end
 
-      # Verifies that the durable consumer exists on the target stream, creating it if missing.
+      # Reads the bound consumer's actual `ack_wait` (seconds) from JetStream when available.
       #
-      # @param stream [String] Explicit JetStream stream name.
-      # @param durable [String] Durable consumer name.
-      # @param config [Hash] Consumer configuration for creation.
+      # @param subscription [Object] Active JetStream pull subscription.
       #
-      # @return [Object] Consumer info from JetStream.
-      def ensure_consumer(stream, durable, config)
-        @jetstream.consumer_info(stream, durable)
-      rescue NATS::JetStream::Error::NotFound
-        @jetstream.add_consumer(stream, config)
-      end
+      # @return [Numeric, nil] Bound consumer `ack_wait` in seconds, or `nil` if unavailable.
+      def bound_ack_wait(subscription)
+        return nil unless subscription.respond_to?(:jsi) && subscription.jsi && @jetstream.respond_to?(:consumer_info)
 
-      # Resolves the durable name for an endpoint using {NatsJetstreamEndpoint.resolve_durable_name}.
-      #
-      # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration to inspect.
-      #
-      # @return [String] Validated durable consumer name.
-      def resolved_durable_name(endpoint)
-        NatsJetstreamEndpoint.resolve_durable_name(name: endpoint.name, subject: endpoint.subject, durable: endpoint.durable)
-      end
-
-      # Resolves the JetStream subject string for an endpoint.
-      #
-      # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration to inspect.
-      #
-      # @return [String] Subject string for subscription and consumer filtering.
-      def resolved_subject(endpoint)
-        (endpoint.subject || endpoint.name).to_s
+        @jetstream.consumer_info(subscription.jsi.stream, subscription.jsi.consumer)&.config&.ack_wait
       end
 
       # Builds the JetStream consumer configuration for an endpoint.
@@ -152,11 +134,10 @@ module Rubyists
       #
       # @return [Hash] Consumer configuration accepted by `add_consumer` and `pull_subscribe`.
       def consumer_config(endpoint)
-        {
-          durable_name: resolved_durable_name(endpoint),
-          filter_subject: resolved_subject(endpoint),
-          ack_policy: 'explicit',
-        }.merge(safe_consumer_options(endpoint))
+        durable_name = NatsJetstreamEndpoint.resolve_durable_name(name: endpoint.name, subject: endpoint.subject, durable: endpoint.durable)
+        { durable_name:, filter_subject: (endpoint.subject || endpoint.name).to_s, ack_policy: 'explicit' }.merge(
+          safe_consumer_options(endpoint),
+        )
       end
 
       # Removes Leopard-managed consumer keys from optional user consumer overrides.
@@ -173,12 +154,13 @@ module Rubyists
       #
       # @param subscription [Object] Pull subscription for the endpoint.
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration being consumed.
+      # @param interval [Float, nil] Heartbeat interval in seconds derived from the bound consumer.
       #
       # @return [void]
-      def consume_endpoint(subscription, endpoint)
+      def consume_endpoint(subscription, endpoint, interval)
         while @running
           begin
-            consume_batch(subscription, endpoint)
+            consume_batch(subscription, endpoint, interval)
           rescue NATS::Timeout
             next if @running
           rescue StandardError => e
@@ -188,34 +170,44 @@ module Rubyists
         end
       end
 
-      # Fetches one batch from JetStream and processes each message under a synchronized heartbeat.
+      # Fetches one batch and starts lease heartbeats for every fetched message immediately.
       #
       # @param subscription [Object] Pull subscription for the endpoint.
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration being consumed.
+      # @param interval [Float, nil] Heartbeat interval in seconds.
       #
       # @return [void]
-      def consume_batch(subscription, endpoint)
-        subscription.fetch(endpoint.batch, timeout: endpoint.fetch_timeout).each do |raw_msg|
-          process_jetstream_message(raw_msg, endpoint)
-        end
+      def consume_batch(subscription, endpoint, interval)
+        messages = subscription.fetch(endpoint.batch, timeout: endpoint.fetch_timeout)
+        guards = messages.map { |raw_msg| start_heartbeat(raw_msg, interval) }
+        messages.zip(guards).each { |raw_msg, guard| dispatch_message(raw_msg, endpoint, guard) }
+      ensure
+        guards&.each(&:stop)
       end
 
-      # Dispatches a single raw JetStream message with an active `in_progress` heartbeat.
+      # Instantiates and starts a lease heartbeat for one fetched message.
+      #
+      # @param raw_msg [Object] Raw JetStream message.
+      # @param interval [Float, nil] Heartbeat interval in seconds.
+      #
+      # @return [NatsJetstreamHeartbeat]
+      def start_heartbeat(raw_msg, interval)
+        guard = @heartbeat_class.new(raw_msg:, interval:, logger: @logger, thread_factory: @thread_factory)
+        guard.start
+        guard
+      end
+
+      # Dispatches one message under its active heartbeat guard and stops the guard once settled.
       #
       # @param raw_msg [Object] Raw JetStream message.
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration being consumed.
+      # @param guard [NatsJetstreamHeartbeat] Active heartbeat guard for this message.
       #
       # @return [Object] Result returned by `@process_message`.
-      def process_jetstream_message(raw_msg, endpoint)
-        heartbeat = @heartbeat_class.new(
-          raw_msg:,
-          interval: @heartbeat_class.interval_for(endpoint),
-          logger: @logger,
-          thread_factory: @thread_factory,
-        )
-        heartbeat.run do |guard|
-          @process_message.call(raw_msg, endpoint.handler, @callbacks.callbacks_for(endpoint, heartbeat: guard))
-        end
+      def dispatch_message(raw_msg, endpoint, guard)
+        @process_message.call(raw_msg, endpoint.handler, @callbacks.callbacks_for(endpoint, heartbeat: guard))
+      ensure
+        guard.stop
       end
     end
   end
