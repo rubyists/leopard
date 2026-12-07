@@ -1,0 +1,58 @@
+# frozen_string_literal: true
+
+require 'nats/client'
+require_relative '../../helper'
+require Rubyists::Leopard.libroot / 'leopard/client/transport_resolver'
+
+class ClientTransportResolverTest < Minitest::Test
+  def setup
+    @logs = []
+    @logger = Object.new
+    @logger.define_singleton_method(:info) { |msg, **kw| @logs_ref << [msg, kw] }
+    @logger.instance_variable_set(:@logs_ref, @logs)
+  end
+
+  def test_resolves_jetstream_when_stream_captures_subject_and_caches_permanently
+    probes = 0
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) && 'ORDERS' }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
+
+    assert_equal %i[jetstream jetstream], [resolver.resolve('orders.created'), resolver.resolve('orders.created')]
+    assert_equal 1, probes
+    assert_equal [{ subject: 'orders.created', transport: :jetstream, reason: 'captured by stream ORDERS' }], [@logs.first.last]
+  end
+
+  def test_resolves_service_api_when_no_stream_captures_subject
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| raise NATS::JetStream::Error::NotFound }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
+
+    assert_equal :service_api, resolver.resolve('echo')
+    assert_equal 'no JetStream stream captures subject', @logs.first.last[:reason]
+  end
+
+  def test_resolves_service_api_when_jetstream_unavailable
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| raise NATS::JetStream::Error::ServiceUnavailable }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
+
+    assert_equal :service_api, resolver.resolve('echo')
+    assert_equal 'JetStream unavailable', @logs.first.last[:reason]
+  end
+
+  def test_invalidate_and_ttl_expiry_trigger_reprobe
+    now = 100.0
+    probes = 0
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) && 'ORDERS' }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger, resolution_ttl: 5, clock: -> { now })
+
+    resolver.resolve('orders.created')
+    now += 6
+    resolver.resolve('orders.created')
+    resolver.invalidate('orders.created', reason: 'migrated')
+
+    assert_equal [:jetstream, 3], [resolver.resolve('orders.created'), probes]
+  end
+end
