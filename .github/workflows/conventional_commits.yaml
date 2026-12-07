@@ -2,11 +2,16 @@
 name: Conventional Commits And PR titles
 
 on:  # yamllint disable-line rule:truthy
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
+      - reopened
       - synchronize
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   comventional_commits:
@@ -26,6 +31,9 @@ jobs:
   conventional_pr_title:
     name: Validate PR title
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
     steps:
       -
         env:
