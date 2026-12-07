@@ -51,7 +51,9 @@ module Rubyists
       def execute_stack(wrapper, handler, callbacks)
         handler_error = nil
         result = app(handler, ->(err) { handler_error = err }).call(wrapper)
-        return [result, ->(msg, _res) { callbacks[:on_error].call(msg, handler_error) }] if handler_error
+        if handler_error && result.is_a?(Dry::Monads::Failure) && result.failure.equal?(handler_error)
+          return [result, ->(msg, _res) { callbacks[:on_error].call(msg, handler_error) }]
+        end
 
         [result, resolve_callback(result, callbacks)]
       rescue StandardError => e
