@@ -11,10 +11,11 @@ require_relative 'metrics_server'
 require_relative 'nats_jetstream_endpoint'
 require_relative 'nats_jetstream_consumer'
 require_relative 'nats_request_reply_callbacks'
+require_relative 'transports'
 
 module Rubyists
   module Leopard
-    # DSL and runtime integration for Leopard request/reply and JetStream workers.
+    # DSL and runtime integration for Leopard Service API and JetStream workers.
     module NatsApiServer
       include Dry::Monads[:result]
       extend Dry::Monads[:result]
@@ -32,104 +33,32 @@ module Rubyists
         base.extend(Dry::Configurable)
         base.setting :logger, default: Rubyists::Leopard.logger, reader: true
         base.setting :request_reply_failure_log_policy, default: nil, reader: true
+        base.setting :transport, default: Transports::DEFAULT
+        base.setting :transport_options, default: {}
       end
 
-      # Configuration for a request/reply endpoint declared with {.endpoint}.
-      Endpoint = Struct.new(:name, :subject, :queue, :group, :handler, keyword_init: true)
+      # Unified configuration for an endpoint declared with {.endpoint} or {.jetstream_endpoint}.
+      Endpoint = Struct.new(:name, :subject, :queue, :group, :transport, :transport_opts, :handler, keyword_init: true)
 
-      # Class-level DSL for defining Leopard endpoints, middleware, and worker startup.
-      module ClassMethods
+      # Class-level worker spawning, signal trapping, and graceful shutdown helpers.
+      module ServerRunner
         include MetricsServer
 
-        # Returns the configured request/reply endpoints for the service class.
-        #
-        # @return [Array<Endpoint>] Declared request/reply endpoints.
-        def endpoints = @endpoints ||= []
-        # Returns the configured JetStream endpoints for the service class.
-        #
-        # @return [Array<NatsJetstreamEndpoint>] Declared JetStream pull-consumer endpoints.
-        def jetstream_endpoints = @jetstream_endpoints ||= []
-        # Returns the configured endpoint groups for the service class.
-        #
-        # @return [Hash{Symbol,String => Hash}] Declared group definitions.
-        def groups = @groups ||= {}
-        # Returns the configured middleware stack for the service class.
-        #
-        # @return [Array<Array>] Middleware declarations in registration order.
-        def middleware = @middleware ||= []
-
-        # Define an endpoint for the NATS API server.
-        #
-        # @param name [String] The name of the endpoint.
-        # @param subject [String, nil] The NATS subject to listen on. Defaults to the endpoint name.
-        # @param queue [String, nil] The NATS queue group to use. Defaults to nil.
-        # @param group [String, nil] The group this endpoint belongs to. Defaults to nil.
-        # @param handler [Proc] The block that will handle incoming messages.
-        # @yield [wrapper] Handles the wrapped request message.
-        # @yieldparam wrapper [MessageWrapper] The wrapped inbound NATS message.
-        # @yieldreturn [Dry::Monads::Result] The handler result.
-        #
-        # @return [void]
-        def endpoint(name, subject: nil, queue: nil, group: nil, &handler)
-          endpoints << Endpoint.new(name:, subject: subject || name, queue:, group:, handler:)
-        end
-
-        # Define a JetStream pull consumer endpoint.
-        #
-        # @param name [String] The name of the endpoint.
-        # @param options [Hash] JetStream endpoint configuration.
-        # @option options [String] :stream The JetStream stream name.
-        # @option options [String] :subject The JetStream subject filter.
-        # @option options [String] :durable The durable consumer name.
-        # @option options [Hash, NATS::JetStream::API::ConsumerConfig, nil] :consumer Optional consumer config.
-        # @option options [Integer] :batch (1) Number of messages to fetch per pull request.
-        # @option options [Numeric] :fetch_timeout (5) Maximum time to wait for fetched messages.
-        # @option options [Numeric, nil] :nak_delay Optional delayed redelivery value for `nak`.
-        # @param handler [Proc] The block that will handle incoming messages.
-        # @yield [wrapper] Handles the wrapped JetStream message.
-        # @yieldparam wrapper [MessageWrapper] The wrapped inbound JetStream message.
-        # @yieldreturn [Dry::Monads::Result] The handler result.
-        #
-        # @return [void]
-        def jetstream_endpoint(name, **options, &handler)
-          jetstream_endpoints << build_jetstream_endpoint(name, options, handler)
-        end
-
-        # Define a group for organizing endpoints.
-        #
-        # @param name [String] The name of the group.
-        # @param group [String, nil] The parent group this group belongs to. Defaults to nil.
-        # @param queue [String, nil] The NATS queue group to use for this group. Defaults to nil.
-        #
-        # @return [void]
-        def group(name, group: nil, queue: nil)
-          groups[name] = { name:, parent: group, queue: }
-        end
-
-        # Use a middleware class for processing messages.
-        #
-        # @param klass [Class] The middleware class to use.
-        # @param args [Array] Optional arguments to pass to the middleware class.
-        # @param block [Proc] Optional block to pass to the middleware class.
-        #
-        # @return [void]
-        def use(klass, *args, &block)
-          middleware << [klass, args, block]
-        end
-
-        # Start the NATS API server.
-        # This method connects to the NATS server and spawns multiple instances of the API server.
+        # Start the NATS listener server.
+        # This method connects to the NATS server and spawns multiple worker instances.
         #
         # @param nats_url [String] The URL of the NATS server to connect to.
-        # @param service_opts [Hash] Options for the NATS service.
+        # @param service_opts [Hash] Options for the NATS service (optional for pure JetStream listeners).
         # @param instances [Integer] The number of instances to spawn. Defaults to 1.
         # @param blocking [Boolean] If false, does not block current thread after starting the server. Defaults to true.
+        # @param transport [Symbol, String, nil] Optional runtime transport override (`:service_api` or `:jetstream`).
         #
         # @return [Concurrent::FixedThreadPool, void] The worker pool for non-blocking runs, otherwise blocks forever.
-        def run(nats_url:, service_opts:, instances: 1, blocking: true)
+        def run(nats_url:, service_opts: {}, instances: 1, blocking: true, transport: nil)
+          resolved_transport = transport.nil? ? nil : Transports.normalize(transport)
           logger.info 'Booting NATS API server...'
           workers = Concurrent::Array.new
-          pool = spawn_instances(nats_url, service_opts, instances, workers, blocking)
+          pool = spawn_instances(nats_url, service_opts.dup, instances, workers, blocking, transport: resolved_transport)
           logger.info 'Setting up signal trap...'
           trap_signals(workers, pool)
           start_metrics_server(workers) if ENV['LEOPARD_METRICS_PORT']
@@ -147,17 +76,18 @@ module Rubyists
         # @param count [Integer] The number of instances to spawn.
         # @param workers [Array] The array to store worker instances.
         # @param blocking [Boolean] If false, does not block current thread after starting the server.
+        # @param transport [Symbol, nil] Optional runtime transport override.
         #
         # @return [Concurrent::FixedThreadPool] The thread pool managing the worker threads.
         # @raise [ArgumentError] If `instance_args` was provided but is not a hash.
-        def spawn_instances(url, opts, count, workers, blocking)
+        def spawn_instances(url, opts, count, workers, blocking, transport: nil) # rubocop:disable Metrics/ParameterLists
           pool = Concurrent::FixedThreadPool.new(count)
           @instance_args = opts.delete(:instance_args) || nil
           logger.info "Building #{count} workers with options: #{opts.inspect}, instance_args: #{@instance_args}"
           raise ArgumentError, 'instance_args must be a Hash' if @instance_args && !@instance_args.is_a?(Hash)
 
           count.times do
-            pool.post { build_worker(url, opts, workers, blocking) }
+            pool.post { build_worker(url, opts, workers, blocking, transport:) }
           end
           pool
         end
@@ -168,12 +98,13 @@ module Rubyists
         # @param service_opts [Hash] Options for the NATS service.
         # @param workers [Array] The array to store worker instances.
         # @param blocking [Boolean] If true, blocks the current thread until the worker is set up.
+        # @param transport [Symbol, nil] Optional runtime transport override.
         #
         # @return [void]
-        def build_worker(nats_url, service_opts, workers, blocking)
+        def build_worker(nats_url, service_opts, workers, blocking, transport: nil)
           worker = @instance_args ? new(**@instance_args) : new
           workers << worker
-          args = { nats_url:, service_opts: }
+          args = { nats_url:, service_opts:, transport: }
           return worker.setup_worker!(**args) if blocking
 
           worker.setup_worker(**args)
@@ -218,7 +149,7 @@ module Rubyists
 
         # Wakes up the main thread to allow it to continue execution after the server is stopped.
         # This is useful when the server is running in a blocking mode.
-        # If the main thread is not blocked, this method does just exits.
+        # If the main thread is not blocked, this method just exits.
         #
         # @return [void]
         def wake_main_thread_and_exit!
@@ -229,24 +160,170 @@ module Rubyists
         rescue StandardError
           exit 1
         end
+      end
 
-        # Builds a JetStream endpoint struct with Leopard defaults applied.
+      # Class-level DSL for defining Leopard transports, endpoints, groups, middleware, and worker startup.
+      module ClassMethods
+        include ServerRunner
+
+        # Returns the configured endpoints for the service class.
         #
-        # @param name [String, Symbol] Endpoint name.
-        # @param options [Hash] JetStream endpoint options.
-        # @param handler [Proc] Endpoint handler block.
+        # @return [Array<Endpoint>] Declared endpoints across all transports.
+        def endpoints = @endpoints ||= []
+
+        # Returns the configured JetStream endpoints projected into {NatsJetstreamEndpoint} structs.
         #
-        # @return [NatsJetstreamEndpoint] The configured JetStream endpoint definition.
-        def build_jetstream_endpoint(name, options, handler)
-          NatsJetstreamEndpoint.new(
-            name:,
-            handler:,
-            consumer: nil,
-            batch: 1,
-            fetch_timeout: 5,
-            nak_delay: nil,
-            **options,
+        # @return [Array<NatsJetstreamEndpoint>] Declared JetStream pull-consumer endpoints.
+        def jetstream_endpoints
+          endpoints.filter_map do |ep|
+            next unless (ep.transport || transport) == :jetstream
+
+            Transports::JetStream.build_endpoint(ep, groups:, default_options: config.transport_options)
+          end
+        end
+
+        # Returns the configured endpoint groups for the service class.
+        #
+        # @return [Hash{Symbol,String => Hash}] Declared group definitions.
+        def groups = @groups ||= {}
+
+        # Returns the configured middleware stack for the service class.
+        #
+        # @return [Array<Array>] Middleware declarations in registration order.
+        def middleware = @middleware ||= []
+
+        # Declares or reads the default transport for this listener (`:service_api` or `:jetstream`).
+        #
+        # Defaults to `:service_api` when not declared. Optional keyword arguments supply default
+        # transport options (such as `batch:`, `ack_sync_timeout:`, `in_progress_interval:`, or
+        # `consumer:`) merged into endpoints using this transport.
+        #
+        # @param name [Symbol, String, nil] Transport name (`:service_api` or `:jetstream`), or `nil` to read.
+        # @param options [Hash] Optional default transport options for endpoints in this listener.
+        #
+        # @return [Symbol] The active canonical transport name.
+        # @raise [ConfigurationError] If the transport name is unknown or `durable: false` is passed.
+        def transport(name = nil, **options)
+          return Transports.normalize(config.transport) if name.nil? && options.empty?
+
+          normalized = Transports.normalize(name || config.transport)
+          apply_transport_options(normalized, options)
+          config.transport = normalized
+        end
+
+        # Define an endpoint for the NATS listener.
+        #
+        # Uses the listener's configured {.transport} (`:service_api` by default) unless overridden
+        # via `transport:`.
+        #
+        # @param name [String, Symbol] The name of the endpoint.
+        # @param subject [String, Symbol, nil] The NATS subject to listen on. Defaults to the endpoint name.
+        # @param queue [String, Symbol, nil] The NATS queue group to use (Service API transport). Defaults to nil.
+        # @param group [String, Symbol, nil] The group this endpoint belongs to. Defaults to nil.
+        # @param transport [Symbol, String, nil] Optional per-endpoint transport override (`:service_api` or `:jetstream`).
+        # @param transport_opts [Hash] Additional transport-specific options (e.g. `durable:`, `stream:`, `batch:`, `consumer:`).
+        # @param handler [Proc] The block that will handle incoming messages.
+        # @yield [wrapper] Handles the wrapped request or JetStream message.
+        # @yieldparam wrapper [MessageWrapper] The wrapped inbound NATS message.
+        # @yieldreturn [Dry::Monads::Result] The handler result.
+        #
+        # @return [void]
+        # @raise [ConfigurationError] If `transport:` is unknown or `durable: false` is passed for JetStream.
+        def endpoint(name, subject: nil, queue: nil, group: nil, transport: nil, **transport_opts, &handler) # rubocop:disable Metrics/ParameterLists
+          normalized = normalize_endpoint_transport(name, transport, transport_opts)
+          endpoints << Endpoint.new(
+            name:, subject: subject || name, queue:, group:,
+            transport: normalized, transport_opts:, handler:
           )
+        end
+
+        # Define a JetStream pull consumer endpoint.
+        #
+        # @deprecated Use {.transport} `:jetstream` with {.endpoint}, or `endpoint(..., transport: :jetstream)`.
+        #
+        # @param name [String, Symbol] The name of the endpoint.
+        # @yield [wrapper] Handles the wrapped JetStream message.
+        # @yieldparam wrapper [MessageWrapper] The wrapped inbound JetStream message.
+        # @yieldreturn [Dry::Monads::Result] The handler result.
+        #
+        # @return [void]
+        def jetstream_endpoint(name, **, &)
+          warn_jetstream_endpoint_deprecation(name)
+          endpoint(name, transport: :jetstream, **, &)
+        end
+
+        # Define a group for organizing endpoints.
+        #
+        # @param name [String, Symbol] The name of the group.
+        # @param group [String, Symbol, nil] The parent group this group belongs to. Defaults to nil.
+        # @param queue [String, Symbol, nil] The NATS queue group to use for this group. Defaults to nil.
+        #
+        # @return [void]
+        def group(name, group: nil, queue: nil)
+          groups[name] = { name:, parent: group, queue: }
+        end
+
+        # Use a middleware class for processing messages.
+        #
+        # @param klass [Class] The middleware class to use.
+        # @param args [Array] Optional arguments to pass to the middleware class.
+        # @param block [Proc] Optional block to pass to the middleware class.
+        #
+        # @return [void]
+        def use(klass, *args, &block)
+          middleware << [klass, args, block]
+        end
+
+        private
+
+        # Validates and merges top-level transport options into `config.transport_options`.
+        #
+        # @param transport_name [Symbol] Normalized transport name.
+        # @param options [Hash] Default options supplied to {.transport}.
+        #
+        # @return [void]
+        def apply_transport_options(transport_name, options)
+          return if options.empty?
+
+          validate_jetstream_durable!(:transport, options[:durable]) if transport_name == :jetstream && options.key?(:durable)
+          config.transport_options = Transports::JetStream.merge_options(config.transport_options, options)
+        end
+
+        # Normalizes an endpoint's transport override and validates JetStream durable settings.
+        #
+        # @param name [Symbol, String] Endpoint name.
+        # @param transport_opt [Symbol, String, nil] Explicit per-endpoint transport override.
+        # @param transport_opts [Hash] Per-endpoint transport options.
+        #
+        # @return [Symbol, nil] Normalized transport override or `nil`.
+        def normalize_endpoint_transport(name, transport_opt, transport_opts)
+          normalized = transport_opt.nil? ? nil : Transports.normalize(transport_opt)
+          effective = normalized || transport
+          validate_jetstream_durable!(name, transport_opts[:durable]) if effective == :jetstream && transport_opts.key?(:durable)
+          normalized
+        end
+
+        # Emits a deprecation notice when the legacy {.jetstream_endpoint} DSL is called.
+        #
+        # @param name [Symbol, String] Endpoint name being declared.
+        #
+        # @return [void]
+        def warn_jetstream_endpoint_deprecation(name)
+          message = "[DEPRECATION] `jetstream_endpoint(#{name.inspect})` is deprecated; " \
+                    'use `transport :jetstream` with `endpoint` or `endpoint(..., transport: :jetstream)` instead.'
+          logger.warn message
+          Kernel.warn message, uplevel: 2, category: :deprecated
+        end
+
+        # Validates that a JetStream durable option is not explicitly disabled.
+        #
+        # @param name [Symbol, String] Endpoint or declaration name.
+        # @param durable [Object] Configured durable option value.
+        #
+        # @return [void]
+        # @raise [ConfigurationError] If `durable` is `false`.
+        def validate_jetstream_durable!(name, durable)
+          NatsJetstreamEndpoint.resolve_durable_name(name:, subject: name, durable:)
         end
       end
 
@@ -257,40 +334,40 @@ module Rubyists
         # @return [Object] The configured logger.
         def logger = self.class.logger
 
-        # Sets up a worker thread for the NATS API server.
-        # This method connects to the NATS server, adds the service, groups, and endpoints,
+        # Sets up a worker thread for the NATS listener.
+        # Connects to NATS and starts only the transports required by this worker's endpoints.
         #
         # @param nats_url [String] The URL of the NATS server.
-        # @param service_opts [Hash] Options for the NATS service.
+        # @param service_opts [Hash] Options for the NATS service (used when Service API endpoints are active).
+        # @param transport [Symbol, String, nil] Optional runtime transport override for endpoints without an explicit transport.
         #
         # @return [void]
-        def setup_worker(nats_url: 'nats://localhost:4222', service_opts: {})
+        def setup_worker(nats_url: 'nats://localhost:4222', service_opts: {}, transport: nil)
           initialize_worker_state
           connect_client(nats_url)
-          initialize_service(service_opts)
-          add_endpoints(self.class.endpoints.dup, add_groups(self.class.groups.dup))
-          start_jetstream_consumer(self.class.jetstream_endpoints.dup)
+          start_transports(service_opts:, transport:)
         end
 
-        # Sets up a worker thread for the NATS API server and blocks the current thread.
+        # Sets up a worker thread for the NATS listener and blocks the current thread.
         #
         # @see #setup_worker
         # @param nats_url [String] The URL of the NATS server.
         # @param service_opts [Hash] Options for the NATS service.
+        # @param transport [Symbol, String, nil] Optional runtime transport override.
         #
         # @return [void]
-        def setup_worker!(nats_url: 'nats://localhost:4222', service_opts: {})
-          setup_worker(nats_url:, service_opts:)
+        def setup_worker!(nats_url: 'nats://localhost:4222', service_opts: {}, transport: nil)
+          setup_worker(nats_url:, service_opts:, transport:)
           sleep
         end
 
-        # Stops the NATS API server worker.
+        # Stops the NATS listener worker, draining active transports before closing the client connection.
         #
         # @return [void]
         def stop
           @running = false
-          stop_jetstream
-          stop_service
+          stop_transports
+          close_client
           wake_worker
         rescue ThreadError
           nil
@@ -298,11 +375,14 @@ module Rubyists
 
         private
 
-        # Captures the current thread for later wakeup during shutdown.
+        # Captures the current thread and resets transport tracking state.
         #
         # @return [Thread] The current worker thread.
         def initialize_worker_state
           @thread = Thread.current
+          @transports = []
+          @service = nil
+          @jetstream_consumer = nil
         end
 
         # Opens the NATS client connection for this worker.
@@ -314,45 +394,114 @@ module Rubyists
           @client = NATS.connect(nats_url)
         end
 
-        # Registers the NATS service for this worker.
+        # Builds and starts active transport adapters for the worker's declared endpoints.
         #
-        # @param service_opts [Hash] Options for the NATS service.
+        # @param service_opts [Hash] Service API options.
+        # @param transport [Symbol, String, nil] Optional runtime default transport override.
         #
-        # @return [Object] The created NATS service.
-        def initialize_service(service_opts)
-          @service = @client.services.add(build_service_opts(service_opts:))
+        # @return [Array<Object>] Started transport instances.
+        def start_transports(service_opts:, transport:)
+          grouped = partition_endpoints(transport)
+          grouped.each do |transport_name, eps|
+            adapter = build_transport(transport_name, eps, service_opts:)
+            adapter.start
+            register_transport(transport_name, adapter)
+          end
+          @transports
         end
 
-        # Starts the JetStream consumer coordinator when JetStream endpoints are present.
+        # Partitions class endpoints by their resolved transport name.
         #
-        # @param endpoints [Array<NatsJetstreamEndpoint>] JetStream endpoints for this worker.
+        # @param runtime_transport [Symbol, String, nil] Optional runtime transport override.
         #
-        # @return [void]
-        def start_jetstream_consumer(endpoints)
-          return if endpoints.empty?
+        # @return [Hash{Symbol => Array<Endpoint>}] Non-empty endpoint lists keyed by transport symbol.
+        def partition_endpoints(runtime_transport)
+          default_transport = runtime_transport.nil? ? self.class.transport : Transports.normalize(runtime_transport)
+          self.class.endpoints.dup.group_by { |ep| ep.transport || default_transport }
+        end
 
-          @jetstream_consumer = jetstream_consumer_class.new(
-            jetstream: @client.jetstream,
+        # Instantiates the transport adapter for a given transport key and endpoint subset.
+        #
+        # @param transport_name [Symbol] Canonical transport name (`:service_api` or `:jetstream`).
+        # @param endpoints [Array<Endpoint>] Endpoints assigned to this transport.
+        # @param service_opts [Hash] Service API options.
+        #
+        # @return [Object] Configured transport adapter instance.
+        def build_transport(transport_name, endpoints, service_opts:)
+          klass = Transports.fetch(transport_name)
+          return build_service_api_transport(klass, endpoints, service_opts) if transport_name == :service_api
+
+          build_jetstream_transport(klass, endpoints)
+        end
+
+        # Instantiates the NATS Service API transport adapter.
+        #
+        # @param klass [Class] Service API transport class.
+        # @param endpoints [Array<Endpoint>] Endpoints bound to Service API.
+        # @param service_opts [Hash] Service API options.
+        #
+        # @return [Transports::ServiceApi] Configured Service API adapter.
+        def build_service_api_transport(klass, endpoints, service_opts)
+          klass.new(
+            client: @client,
             endpoints:,
-            logger:,
+            groups: self.class.groups.dup,
+            service_opts:,
+            service_name: default_service_name,
             process_message: method(:process_transport_message),
+            callbacks: request_reply_callbacks,
+          )
+        end
+
+        # Instantiates the durable JetStream transport adapter.
+        #
+        # @param klass [Class] JetStream transport class.
+        # @param endpoints [Array<Endpoint>] Endpoints bound to JetStream.
+        #
+        # @return [Transports::JetStream] Configured JetStream adapter.
+        def build_jetstream_transport(klass, endpoints)
+          klass.new(
+            client: @client,
+            endpoints:,
+            groups: self.class.groups.dup,
+            process_message: method(:process_transport_message),
+            logger:,
+            default_options: self.class.config.transport_options,
+            consumer_class: jetstream_consumer_class,
             thread_factory:,
           )
-          @jetstream_consumer.start
         end
 
-        # Stops the JetStream consumer coordinator if one was started.
+        # Records an active transport and exposes legacy `@service`/`@jetstream_consumer` ivars.
+        #
+        # @param transport_name [Symbol] Canonical transport name.
+        # @param adapter [Object] Started transport adapter.
         #
         # @return [void]
-        def stop_jetstream
-          @jetstream_consumer&.stop
+        def register_transport(transport_name, adapter)
+          @transports << adapter
+          @service = adapter.service if transport_name == :service_api
+          @jetstream_consumer = adapter.consumer if transport_name == :jetstream
         end
 
-        # Stops the registered NATS service and closes the client connection.
+        # Returns the default NATS Service API name derived from the worker class name.
+        #
+        # @return [String] Dot-delimited class name.
+        def default_service_name
+          (self.class.name || 'LeopardService').split('::').join('.')
+        end
+
+        # Stops all started transports in reverse registration order.
         #
         # @return [void]
-        def stop_service
-          @service&.stop
+        def stop_transports
+          @transports&.reverse_each(&:stop)
+        end
+
+        # Closes the worker's NATS client connection after all transports have drained.
+        #
+        # @return [void]
+        def close_client
           @client&.close
         end
 
@@ -370,69 +519,11 @@ module Rubyists
           NatsJetstreamConsumer
         end
 
-        # Returns the thread factory used for JetStream consumer loops.
+        # Returns the thread factory used for JetStream consumer and heartbeat loops.
         #
         # @return [Class] The thread factory class.
         def thread_factory
           Thread
-        end
-
-        # Builds the service options for the NATS service.
-        #
-        # @param service_opts [Hash] Options for the NATS service.
-        #
-        # @return [Hash] The complete service options including name and version.
-        def build_service_opts(service_opts:)
-          {
-            name: self.class.name.split('::').join('.'),
-            version: '0.1.0',
-          }.merge(service_opts)
-        end
-
-        # Adds groups to the NATS service.
-        #
-        # @param gps [Hash] The groups to add, where keys are group names and values are group definitions.
-        #
-        # @return [Hash] A map of group names to their created group objects.
-        def add_groups(gps)
-          created = {}
-          gps.each_key { |name| build_group(gps, created, name) }
-          created
-        end
-
-        # Builds a group in the NATS service.
-        #
-        # @param defs [Hash] The group definitions, where keys are group names and values are group definitions.
-        # @param cache [Hash] A cache to store already created groups.
-        # @param name [String] The name of the group to build.
-        #
-        # @return [NATS::Group] The created group object.
-        # @raise [ArgumentError] If the requested group was never defined.
-        def build_group(defs, cache, name)
-          return cache[name] if cache.key?(name)
-
-          gdef = defs[name]
-          raise ArgumentError, "Group #{name} not defined" unless gdef
-
-          parent = gdef[:parent] ? build_group(defs, cache, gdef[:parent]) : @service
-          cache[name] = parent.groups.add(gdef[:name], queue: gdef[:queue])
-        end
-
-        # Adds endpoints to the NATS service.
-        #
-        # @param endpoints [Array<Hash>] The list of endpoints to add.
-        # @param group_map [Hash] A map of group names to their created group objects.
-        #
-        # @return [void]
-        # @raise [ArgumentError] If an endpoint references an undefined group.
-        def add_endpoints(endpoints, group_map)
-          endpoints.each do |ep|
-            grp = ep.group
-            parent = grp ? group_map[grp] : @service
-            raise ArgumentError, "Group #{grp} not defined" if grp && parent.nil?
-
-            build_endpoint(parent, ep)
-          end
         end
       end
 
@@ -444,19 +535,6 @@ module Rubyists
         def logger = self.class.logger
 
         private
-
-        # Builds an endpoint in the NATS service.
-        #
-        # @param parent [NATS::Group] The parent group or service to add the endpoint to.
-        # @param ept    [Endpoint]    The endpoint definition containing name, subject, queue, and handler.
-        #               NOTE: Named ept because `endpoint` is a DSL method we expose, to avoid confusion.
-        #
-        # @return [void]
-        def build_endpoint(parent, ept)
-          parent.endpoints.add(ept.name, subject: ept.subject, queue: ept.queue) do |raw_msg|
-            process_transport_message(raw_msg, ept.handler, request_reply_callbacks.callbacks)
-          end
-        end
 
         # Processes a raw transport message through Leopard's middleware and callback pipeline.
         #
