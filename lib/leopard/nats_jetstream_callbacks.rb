@@ -4,7 +4,7 @@ require_relative 'errors'
 
 module Rubyists
   module Leopard
-    # Maps Leopard handler outcomes to JetStream `ack_sync`/`ack`, `nak`, and `term` operations.
+    # Maps Leopard handler outcomes to JetStream durable KV replies and `ack_sync`/`ack`, `nak`, and `term`.
     class NatsJetstreamCallbacks
       # Default timeout in seconds for synchronous double-acknowledgments (`ack_sync`).
       DEFAULT_ACK_SYNC_TIMEOUT = 5
@@ -15,23 +15,26 @@ module Rubyists
       # Builds a callback set for JetStream message outcomes.
       #
       # @param logger [#error] Logger used for failures, ack errors, and unhandled exceptions.
+      # @param reply_store [NatsJetstreamReplyStore, nil] Optional store for durable KV replies.
       #
       # @return [void]
-      def initialize(logger:)
+      def initialize(logger:, reply_store: nil)
         @logger = logger
+        @reply_store = reply_store
       end
 
       # Returns transport callbacks for a JetStream endpoint.
       #
       # @param endpoint [NatsJetstreamEndpoint] The endpoint configuration being consumed.
       # @param heartbeat [NatsJetstreamHeartbeat, nil] Optional per-message heartbeat guard synchronized on settle.
+      # @param max_deliver [Integer, nil] Bound consumer's `max_deliver` limit, used to detect terminal `nak`s.
       #
       # @return [Hash{Symbol => #call}] Outcome callbacks keyed by `:on_success`, `:on_failure`, and `:on_error`.
-      def callbacks_for(endpoint, heartbeat: nil)
+      def callbacks_for(endpoint, heartbeat: nil, max_deliver: nil)
         {
-          on_success: ->(wrapper, _result) { settle(heartbeat) { ack_message(wrapper, endpoint) } },
-          on_failure: ->(wrapper, result) { settle(heartbeat) { nak_message(wrapper, result, endpoint) } },
-          on_error: ->(wrapper, error) { settle(heartbeat) { term_message(wrapper, error) } },
+          on_success: ->(wrapper, result) { settle(heartbeat) { handle_success(wrapper, result, endpoint) } },
+          on_failure: ->(wrapper, result) { settle(heartbeat) { handle_failure(wrapper, result, endpoint, max_deliver) } },
+          on_error: ->(wrapper, error) { settle(heartbeat) { handle_error(wrapper, error, endpoint) } },
         }
       end
 
@@ -40,13 +43,94 @@ module Rubyists
       # Executes a terminal acknowledgment callback, coordinating with any active heartbeat guard.
       #
       # @param heartbeat [NatsJetstreamHeartbeat, nil] Active heartbeat guard, if present.
-      # @yield Executes the terminal JetStream acknowledgment operation.
+      # @yield Executes the terminal JetStream settlement operation.
       #
       # @return [Object] Return value of the yielded block.
       def settle(heartbeat, &)
         return yield unless heartbeat
 
         heartbeat.settle(&)
+      end
+
+      # Persists any requested durable KV reply strictly before acknowledging the message.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param result [Dry::Monads::Success] Successful handler result.
+      # @param endpoint [NatsJetstreamEndpoint] Endpoint configuration.
+      #
+      # @return [Object] Result of the JetStream ack call.
+      def handle_success(wrapper, result, endpoint)
+        if reply_enabled?(wrapper)
+          @reply_store.write_success(wrapper, result.value!, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
+        end
+        ack_message(wrapper, endpoint)
+      end
+
+      # Writes a durable error reply only when retries are exhausted, then negatively acknowledges.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param result [Dry::Monads::Failure] Failed handler result.
+      # @param endpoint [NatsJetstreamEndpoint] Endpoint configuration.
+      # @param max_deliver [Integer, nil] Bound consumer `max_deliver` limit.
+      #
+      # @return [void]
+      def handle_failure(wrapper, result, endpoint, max_deliver)
+        write_best_effort_reply(wrapper) do
+          next unless final_delivery?(wrapper, max_deliver)
+
+          @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
+        end
+        nak_message(wrapper, result, endpoint)
+      end
+
+      # Writes a durable error reply (best-effort) before terminating the message.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param error [StandardError] Unhandled exception.
+      # @param endpoint [NatsJetstreamEndpoint] Endpoint configuration.
+      #
+      # @return [void]
+      def handle_error(wrapper, error, endpoint)
+        write_best_effort_reply(wrapper) do
+          @reply_store.write_error(wrapper, code: '500', description: error.message, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
+        end
+        term_message(wrapper, error)
+      end
+
+      # Executes a terminal error-reply write without blocking `nak` or `term` if KV is unavailable.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @yield Performs the KV reply write.
+      #
+      # @return [void]
+      def write_best_effort_reply(wrapper)
+        return unless reply_enabled?(wrapper)
+
+        yield
+      rescue StandardError => e
+        @logger.error 'Failed to write durable JetStream error reply: ', e
+      end
+
+      # Reports whether durable reply persistence is configured and supported for `wrapper`.
+      #
+      # @param wrapper [Object] Wrapped message.
+      #
+      # @return [Boolean]
+      def reply_enabled?(wrapper)
+        !@reply_store.nil? && wrapper.respond_to?(:reply_key)
+      end
+
+      # Reports whether `wrapper` is on its final JetStream delivery attempt according to `max_deliver`.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param max_deliver [Integer, nil] Consumer `max_deliver` setting.
+      #
+      # @return [Boolean]
+      def final_delivery?(wrapper, max_deliver)
+        return false unless max_deliver.is_a?(Integer) && max_deliver.positive?
+
+        delivered = wrapper.respond_to?(:metadata) ? wrapper.metadata&.num_delivered.to_i : 0
+        delivered >= max_deliver
       end
 
       # Acknowledges a successfully processed JetStream message using `ack_sync` by default.
@@ -58,10 +142,8 @@ module Rubyists
       # @raise [ConfigurationError] If the endpoint's `ack_mode` is not supported.
       def ack_message(wrapper, endpoint)
         case resolve_ack_mode(endpoint)
-        when :sync
-          ack_sync_message(wrapper, endpoint)
-        when :async
-          wrapper.raw.ack
+        when :sync then ack_sync_message(wrapper, endpoint)
+        when :async then wrapper.raw.ack
         end
       end
 
@@ -102,10 +184,8 @@ module Rubyists
       #
       # @return [void]
       def nak_message(wrapper, result, endpoint)
-        log_failure(result.failure)
-        return wrapper.raw.nak unless endpoint.nak_delay
-
-        wrapper.raw.nak(delay: endpoint.nak_delay)
+        @logger.error 'Error processing message: ', result.failure
+        endpoint.nak_delay ? wrapper.raw.nak(delay: endpoint.nak_delay) : wrapper.raw.nak
       end
 
       # Terminates a JetStream message after an unhandled exception.
@@ -117,15 +197,6 @@ module Rubyists
       def term_message(wrapper, error)
         @logger.error 'Unhandled JetStream error: ', error
         wrapper.raw.term
-      end
-
-      # Logs the failure payload returned by a handler.
-      #
-      # @param failure [Object] The failure payload from the handler.
-      #
-      # @return [void]
-      def log_failure(failure)
-        @logger.error 'Error processing message: ', failure
       end
     end
   end

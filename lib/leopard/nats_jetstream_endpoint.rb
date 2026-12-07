@@ -21,6 +21,8 @@ module Rubyists
       :ack_mode,
       :ack_sync_timeout,
       :in_progress_interval,
+      :reply_bucket,
+      :reply_ttl,
       :handler,
       keyword_init: true,
     ) do

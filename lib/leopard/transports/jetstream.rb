@@ -20,6 +20,8 @@ module Rubyists
           ack_mode: :sync,
           ack_sync_timeout: 5,
           in_progress_interval: nil,
+          reply_bucket: nil,
+          reply_ttl: nil,
         }.freeze
 
         # @!attribute [r] consumer

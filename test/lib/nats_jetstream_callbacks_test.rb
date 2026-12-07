@@ -6,42 +6,59 @@ require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_callbacks'
 require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_endpoint'
 require 'dry/monads'
 
-class NatsJetstreamCallbacksTest < Minitest::Test
-  def setup
+module NatsJetstreamCallbacksTestHelpers
+  private
+
+  def setup_callback_logger
     @logged = []
     @logger = Object.new
     @logger.define_singleton_method(:error) { |*args| @logged_ref << args }
     @logger.instance_variable_set(:@logged_ref, @logged)
+  end
+
+  def tracking_raw(events)
+    raw = Object.new
+    raw.define_singleton_method(:ack_sync) { |**| events << :ack_sync }
+    raw.define_singleton_method(:nak) { |**| events << :nak }
+    raw.define_singleton_method(:term) { |**| events << :term }
+    raw
+  end
+
+  def endpoint(**overrides)
+    Rubyists::Leopard::NatsJetstreamEndpoint.new(
+      name: :events, subject: 'events.created', durable: 'events-consumer',
+      batch: 1, fetch_timeout: 1, nak_delay: nil, ack_mode: :sync, ack_sync_timeout: 5,
+      handler: proc {}, **overrides
+    )
+  end
+end
+
+class NatsJetstreamCallbacksTest < Minitest::Test
+  include NatsJetstreamCallbacksTestHelpers
+
+  def setup
+    setup_callback_logger
     @builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger)
   end
 
   def test_success_uses_ack_sync_by_default
     raw = Minitest::Mock.new
     raw.expect(:ack_sync, true, timeout: 5)
-    wrapper = Struct.new(:raw).new(raw)
-
-    @builder.callbacks_for(endpoint)[:on_success].call(wrapper, Dry::Monads::Result::Success.new(:ok))
-
+    @builder.callbacks_for(endpoint)[:on_success].call(Struct.new(:raw).new(raw), Dry::Monads::Result::Success.new(:ok))
     raw.verify
   end
 
   def test_success_uses_configured_ack_sync_timeout
     raw = Minitest::Mock.new
     raw.expect(:ack_sync, true, timeout: 12)
-    wrapper = Struct.new(:raw).new(raw)
-
-    @builder.callbacks_for(endpoint(ack_sync_timeout: 12))[:on_success].call(wrapper, Dry::Monads::Result::Success.new(:ok))
-
+    @builder.callbacks_for(endpoint(ack_sync_timeout: 12))[:on_success].call(Struct.new(:raw).new(raw), Dry::Monads::Result::Success.new(:ok))
     raw.verify
   end
 
   def test_success_uses_async_ack_when_configured
     raw = Minitest::Mock.new
     raw.expect(:ack, true)
-    wrapper = Struct.new(:raw).new(raw)
-
-    @builder.callbacks_for(endpoint(ack_mode: :async))[:on_success].call(wrapper, Dry::Monads::Result::Success.new(:ok))
-
+    @builder.callbacks_for(endpoint(ack_mode: :async))[:on_success].call(Struct.new(:raw).new(raw), Dry::Monads::Result::Success.new(:ok))
     raw.verify
   end
 
@@ -66,9 +83,7 @@ class NatsJetstreamCallbacksTest < Minitest::Test
   def test_failure_logs_and_naks_with_optional_delay
     raw = Minitest::Mock.new
     raw.expect(:nak, true, delay: 3)
-    wrapper = Struct.new(:raw).new(raw)
-
-    @builder.callbacks_for(endpoint(nak_delay: 3))[:on_failure].call(wrapper, Dry::Monads::Result::Failure.new('retry'))
+    @builder.callbacks_for(endpoint(nak_delay: 3))[:on_failure].call(Struct.new(:raw).new(raw), Dry::Monads::Result::Failure.new('retry'))
     raw.verify
 
     assert_match(/Error processing message/, @logged.first.first)
@@ -77,9 +92,7 @@ class NatsJetstreamCallbacksTest < Minitest::Test
   def test_error_logs_and_terms
     raw = Minitest::Mock.new
     raw.expect(:term, true)
-    wrapper = Struct.new(:raw).new(raw)
-
-    @builder.callbacks_for(endpoint)[:on_error].call(wrapper, RuntimeError.new('boom'))
+    @builder.callbacks_for(endpoint)[:on_error].call(Struct.new(:raw).new(raw), RuntimeError.new('boom'))
     raw.verify
 
     assert_match(/Unhandled JetStream error/, @logged.first.first)
@@ -108,17 +121,9 @@ class NatsJetstreamCallbacksTest < Minitest::Test
 
   def processor_for(wrapper)
     Rubyists::Leopard::MessageProcessor.new(
-      wrapper_factory: ->(_) { wrapper },
-      middleware: -> { [] },
-      execute_handler: ->(*) { Dry::Monads::Result::Success.new(:ok) },
-      logger: @logger,
+      wrapper_factory: ->(_) { wrapper }, middleware: -> { [] },
+      execute_handler: ->(*) { Dry::Monads::Result::Success.new(:ok) }, logger: @logger
     )
-  end
-
-  def tracking_raw(events)
-    raw = Object.new
-    raw.define_singleton_method(:ack_sync) { |**| events << :ack_sync }
-    raw
   end
 
   def tracking_heartbeat(events)
@@ -126,12 +131,65 @@ class NatsJetstreamCallbacksTest < Minitest::Test
     heartbeat.define_singleton_method(:settle) { |&blk| (events << :settle) && blk.call }
     heartbeat
   end
+end
 
-  def endpoint(**overrides)
-    Rubyists::Leopard::NatsJetstreamEndpoint.new(
-      name: :events, subject: 'events.created', durable: 'events-consumer',
-      batch: 1, fetch_timeout: 1, nak_delay: nil, ack_mode: :sync, ack_sync_timeout: 5,
-      handler: proc {}, **overrides
-    )
+class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
+  include NatsJetstreamCallbacksTestHelpers
+
+  def setup = setup_callback_logger
+
+  def test_writes_durable_success_reply_before_ack_sync
+    events = []
+    builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+    wrapper = Struct.new(:raw, :reply_key).new(tracking_raw(events), 'cli1.msg-1')
+
+    builder.callbacks_for(endpoint)[:on_success].call(wrapper, Dry::Monads::Result::Success.new(done: true))
+
+    assert_equal %i[write_success ack_sync], events
+  end
+
+  def test_skips_ack_sync_when_durable_success_reply_write_fails
+    events = []
+    reply_store = Object.new
+    reply_store.define_singleton_method(:write_success) { |*, **| raise 'kv timeout' }
+    builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store:)
+    wrapper = Struct.new(:raw, :reply_key).new(tracking_raw(events), 'cli1.msg-1')
+
+    assert_raises(RuntimeError) { builder.callbacks_for(endpoint)[:on_success].call(wrapper, Dry::Monads::Result::Success.new(:ok)) }
+    assert_empty events
+  end
+
+  def test_writes_failure_reply_only_on_final_delivery
+    events = []
+    builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+    callbacks = builder.callbacks_for(endpoint, max_deliver: 2)
+    raw = tracking_raw(events)
+
+    callbacks[:on_failure].call(meta_wrapper(raw, 1), Dry::Monads::Result::Failure.new('retry'))
+    callbacks[:on_failure].call(meta_wrapper(raw, 2), Dry::Monads::Result::Failure.new('final'))
+
+    assert_equal %i[nak write_failure nak], events
+  end
+
+  def test_writes_error_reply_before_term
+    events = []
+    builder = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+    builder.callbacks_for(endpoint)[:on_error].call(meta_wrapper(tracking_raw(events), 1), RuntimeError.new('boom'))
+
+    assert_equal %i[write_error term], events
+  end
+
+  private
+
+  def meta_wrapper(raw, num_delivered)
+    Struct.new(:raw, :reply_key, :metadata).new(raw, 'cli1.msg-1', Struct.new(:num_delivered).new(num_delivered))
+  end
+
+  def tracking_reply_store(events)
+    store = Object.new
+    store.define_singleton_method(:write_success) { |*, **| events << :write_success }
+    store.define_singleton_method(:write_failure) { |*, **| events << :write_failure }
+    store.define_singleton_method(:write_error) { |*, **| events << :write_error }
+    store
   end
 end

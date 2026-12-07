@@ -460,3 +460,102 @@ class NatsJetstreamTransportSwitchIntegrationTest < Minitest::Test
     klass
   end
 end
+
+class NatsJetstreamDurableReplyIntegrationTest < Minitest::Test
+  include NatsJetstreamBrokerHelpers
+  include NatsJetstreamServiceHelpers
+
+  def setup
+    @buckets = []
+    setup_integration_context
+  end
+
+  def teardown
+    @workers.reverse_each(&:stop)
+    @workers.clear
+    @buckets.reverse_each { |bucket| delete_kv_bucket(bucket) }
+    teardown_integration_context
+  end
+
+  def test_writes_durable_success_reply_to_kv_before_ack_sync
+    names = build_names
+    bucket = register_reply_bucket("js_replies_#{names[:token]}")
+    build_worker(names) { |msg| Dry::Monads::Success(echoed: msg.data['amount']) }
+    reply = publish_and_read_reply(names, bucket, "cli.#{names[:token]}", { amount: 42 })
+
+    assert_equal({ 'status' => 'ok', 'data' => { 'echoed' => 42 }, 'headers' => {} }, reply)
+    wait_for { @jetstream.consumer_info(names[:stream], names[:durable]).num_ack_pending.zero? }
+  end
+
+  def test_writes_durable_reply_after_retry_and_skips_premature_failure_reply
+    names = build_names
+    bucket = register_reply_bucket("js_replies_#{names[:token]}")
+    reply_key = "cli.retry_#{names[:token]}"
+    build_worker(names, extra_opts: { consumer: { max_deliver: 3 }, nak_delay: 0.1 }, &retry_once_handler)
+
+    publish(names[:subject], { attempt: true }, header: reply_headers(reply_key, bucket))
+    reply = wait_for_kv_reply(bucket, reply_key)
+
+    assert_equal({ 'status' => 'ok', 'data' => { 'delivered' => 2 }, 'headers' => {} }, reply)
+  end
+
+  def test_writes_durable_error_reply_on_unhandled_exception_before_term
+    names = build_names
+    bucket = register_reply_bucket("js_replies_#{names[:token]}")
+    reply_key = "cli.err_#{names[:token]}"
+    build_worker(names) { |_| raise 'processor exploded' }
+
+    publish(names[:subject], { boom: true }, header: reply_headers(reply_key, bucket))
+    reply = wait_for_kv_reply(bucket, reply_key)
+
+    assert_equal %w[error 500], reply.values_at('status', 'code')
+    assert_equal 'processor exploded', reply['description']
+  end
+
+  private
+
+  def retry_once_handler
+    lambda do |msg|
+      return Dry::Monads::Failure('transient') if msg.metadata.num_delivered == 1
+
+      Dry::Monads::Success(delivered: msg.metadata.num_delivered)
+    end
+  end
+
+  def reply_headers(key, bucket)
+    { 'Leopard-Reply-Key' => key, 'Leopard-Reply-Bucket' => bucket, 'Leopard-Reply-TTL' => '60' }
+  end
+
+  def publish_and_read_reply(names, bucket, key, payload)
+    publish(names[:subject], payload, header: reply_headers(key, bucket))
+    wait_for_kv_reply(bucket, key)
+  end
+
+  def register_reply_bucket(name)
+    @buckets << name
+    name
+  end
+
+  def delete_kv_bucket(bucket)
+    @jetstream&.delete_key_value(bucket)
+  rescue NATS::JetStream::Error::NotFound
+    nil
+  end
+
+  def wait_for_kv_reply(bucket, key)
+    Timeout.timeout(WAIT_TIMEOUT) do
+      loop do
+        entry = fetch_kv_entry(bucket, key)
+        return JSON.parse(entry.value) if entry
+
+        sleep 0.05
+      end
+    end
+  end
+
+  def fetch_kv_entry(bucket, key)
+    @jetstream.key_value(bucket).get(key)
+  rescue NATS::KeyValue::BucketNotFoundError, NATS::KeyValue::KeyNotFoundError
+    nil
+  end
+end
