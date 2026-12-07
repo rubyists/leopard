@@ -61,7 +61,7 @@ describe 'Rubyists::Leopard::NatsApiServer' do # rubocop:disable Metrics/BlockLe
     ep = @klass.jetstream_endpoints.first
 
     assert_equal 'events.created', ep.subject
-    assert_equal 'events-created', ep.durable
+    assert_equal Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('events.created'), ep.durable
     assert_equal 3, ep.batch
     assert_equal 8, ep.ack_sync_timeout
     assert_equal({ ack_wait: 20 }, ep.consumer)
@@ -101,6 +101,35 @@ describe 'Rubyists::Leopard::NatsApiServer' do # rubocop:disable Metrics/BlockLe
       [endpoint.name, endpoint.stream, endpoint.subject, endpoint.durable]
     assert_equal [{ max_deliver: 5 }, 10, 2, 1, blk],
       [endpoint.consumer, endpoint.batch, endpoint.fetch_timeout, endpoint.nak_delay, endpoint.handler]
+  end
+
+  it 'preserves legacy endpoint-name durable default for jetstream_endpoint when durable is omitted' do
+    assert_output('', /\[DEPRECATION\]/) do
+      @klass.jetstream_endpoint(:events, subject: 'events.created') { |msg| Dry::Monads::Success(msg.data) }
+    end
+
+    assert_equal 'events', @klass.jetstream_endpoints.first.durable
+  end
+
+  it 'cleans up started transports if a later transport fails to start' do
+    @klass.endpoint(:health) { :ok }
+    @klass.endpoint(:events, transport: :jetstream, subject: 'events.created') { :ok }
+
+    stopped = []
+    good = Object.new
+    good.define_singleton_method(:start) { nil }
+    good.define_singleton_method(:stop) { stopped << :good }
+    good.define_singleton_method(:service) { Object.new }
+    bad = Object.new
+    bad.define_singleton_method(:start) { raise 'js boom' }
+    bad.define_singleton_method(:stop) { stopped << :bad }
+
+    worker = @klass.new
+    worker.define_singleton_method(:connect_client) { |_| @client = Object.new }
+    worker.define_singleton_method(:build_transport) { |name, *_, **_| name == :service_api ? good : bad }
+
+    assert_raises(RuntimeError) { worker.setup_worker(nats_url: 'nats://localhost:4222') }
+    assert_equal %i[bad good], stopped
   end
 
   it 'skips Service API registration for pure JetStream workers' do

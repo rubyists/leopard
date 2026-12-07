@@ -235,14 +235,16 @@ module Rubyists
         # @deprecated Use {.transport} `:jetstream` with {.endpoint}, or `endpoint(..., transport: :jetstream)`.
         #
         # @param name [String, Symbol] The name of the endpoint.
+        # @param options [Hash] Legacy JetStream endpoint options.
         # @yield [wrapper] Handles the wrapped JetStream message.
         # @yieldparam wrapper [MessageWrapper] The wrapped inbound JetStream message.
         # @yieldreturn [Dry::Monads::Result] The handler result.
         #
         # @return [void]
-        def jetstream_endpoint(name, **, &)
+        def jetstream_endpoint(name, **options, &)
           warn_jetstream_endpoint_deprecation(name)
-          endpoint(name, transport: :jetstream, **, &)
+          options = options.merge(durable: name.to_s) if options[:durable].nil?
+          endpoint(name, transport: :jetstream, **options, &)
         end
 
         # Define a group for organizing endpoints.
@@ -387,20 +389,34 @@ module Rubyists
           @client = NATS.connect(nats_url)
         end
 
-        # Builds and starts active transport adapters for the worker's declared endpoints.
+        # Builds and starts active transport adapters, cleaning up partial startup on failure.
         #
         # @param service_opts [Hash] Service API options.
         # @param transport [Symbol, String, nil] Optional runtime default transport override.
         #
         # @return [Array<Object>] Started transport instances.
         def start_transports(service_opts:, transport:)
-          grouped = partition_endpoints(transport)
-          grouped.each do |transport_name, eps|
-            adapter = build_transport(transport_name, eps, service_opts:)
-            adapter.start
-            register_transport(transport_name, adapter)
+          partition_endpoints(transport).each do |transport_name, eps|
+            start_and_register_transport(transport_name, build_transport(transport_name, eps, service_opts:))
           end
           @transports
+        rescue StandardError
+          stop_transports
+          raise
+        end
+
+        # Starts one transport adapter, stopping it immediately if startup fails partway through.
+        #
+        # @param transport_name [Symbol] Canonical transport name.
+        # @param adapter [Object] Transport adapter instance.
+        #
+        # @return [void]
+        def start_and_register_transport(transport_name, adapter)
+          adapter.start
+          register_transport(transport_name, adapter)
+        rescue StandardError
+          adapter.stop
+          raise
         end
 
         # Partitions class endpoints by their resolved transport name.
