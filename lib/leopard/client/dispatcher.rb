@@ -1,42 +1,48 @@
 # frozen_string_literal: true
 
 require 'dry/monads'
-require 'json'
 require_relative 'response'
+require_relative 'wire'
 
 module Rubyists
   module Leopard
     class Client
-      # Executes a prepared {Request} over `:service_api` or `:jetstream` with retry and JSON handling.
+      # Executes a prepared {Request} over `:service_api` or `:jetstream` with bounded retries,
+      # transport resolution, migration fallback, and zero-gap cutover reply normalization.
       class Dispatcher
-        include Dry::Monads[:result]
-
-        # Service API error description header.
-        ERROR_HEADER = 'Nats-Service-Error'
-
-        # Service API error code header.
-        ERROR_CODE_HEADER = 'Nats-Service-Error-Code'
+        # Error codes that trigger self-healing transport cache invalidation in `:auto` mode.
+        MIGRATION_ERROR_CODES = %i[no_responders no_stream_response].freeze
 
         # Builds a transport dispatcher for a {Client}.
         #
         # @param client [Object] Connected `NATS::Client`.
+        # @param resolver [TransportResolver, nil] Transport resolver used when `mode` is `:auto`.
+        # @param mode [Symbol] Requested transport mode (`:auto`, `:service_api`, or `:jetstream`).
         # @param retries [Integer] Number of retries on transient timeout/IO errors.
         # @param retry_delay [Numeric] Delay in seconds between retries.
         #
         # @return [void]
-        def initialize(client:, retries: 0, retry_delay: 0.1)
+        def initialize(client:, resolver: nil, mode: :auto, retries: 0, retry_delay: 0.1)
           @client = client
+          @resolver = resolver
+          @mode = mode
           @retries = retries
           @retry_delay = retry_delay
         end
 
         # Sends a {Request} using its resolved transport and returns a `Dry::Monads::Result`.
         #
+        # Performs auto-resolution and one-shot migration fallback inside this terminal boundary so
+        # outer client middleware runs strictly once per logical call.
+        #
         # @param request [Request] Prepared outbound request.
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def call(request)
-          dispatch_attempt(request, 0)
+          result = dispatch_attempt(request, 0)
+          return result unless @mode == :auto && @resolver && result.failure? && MIGRATION_ERROR_CODES.include?(result.failure.code)
+
+          fallback_after_migration(request, result)
         end
 
         private
@@ -48,51 +54,166 @@ module Rubyists
         #
         # @return [Dry::Monads::Result]
         def dispatch_attempt(request, attempt)
-          dispatch_once(request)
-        rescue NATS::Timeout => e
-          retry_or_fail(request, :timeout, e, attempt + 1)
-        rescue NATS::IO::NoRespondersError => e
-          failure_response(request, code: :no_responders, description: e.message, raw: e)
-        rescue NATS::JetStream::Error::NoStreamResponse => e
-          failure_response(request, code: :no_stream_response, description: e.message, raw: e)
-        rescue NATS::IO::Error => e
-          retry_or_fail(request, :transport_error, e, attempt + 1)
+          request.transport = @resolver.resolve(request.subject) if request.transport == :auto
+          request.transport == :jetstream ? dispatch_jetstream(request) : dispatch_service_api(request)
+        rescue NATS::Error => e
+          handle_dispatch_error(request, e, attempt)
         end
 
-        # Dispatches a single attempt over the request's selected transport.
+        # Routes NATS transport and JetStream exceptions to retries or terminal `Failure` responses.
         #
         # @param request [Request] Outbound request.
+        # @param error [NATS::Error] Rescued NATS exception.
+        # @param attempt [Integer] Zero-based attempt number.
         #
-        # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
-        def dispatch_once(request)
-          return dispatch_jetstream(request) if request.transport == :jetstream
-
-          dispatch_service_api(request)
+        # @return [Dry::Monads::Result]
+        def handle_dispatch_error(request, error, attempt)
+          case error
+          when NATS::Timeout then retry_or_fail(request, :timeout, error, attempt + 1)
+          when NATS::IO::NoRespondersError then Wire.failure_response(request, code: :no_responders, description: error.message, raw: error)
+          when NATS::JetStream::Error::NoStreamResponse
+            Wire.failure_response(request, code: :no_stream_response, description: error.message, raw: error)
+          when NATS::JetStream::Error::APIError then handle_jetstream_api_error(request, error, attempt)
+          else retry_or_fail(request, :transport_error, error, attempt + 1)
+          end
         end
 
-        # Publishes to JetStream and wraps the confirmed `PubAck` in `Success(Response)`.
+        # Publishes to JetStream, translating expectation options to headers and handling zero-gap cutovers in `:auto` mode.
         #
         # @param request [Request] Outbound JetStream request.
         #
-        # @return [Dry::Monads::Success] `Success(Response)`.
+        # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_jetstream(request)
-          params = { header: request.headers, timeout: request.timeout }.merge(request.options || {})
-          ack = @client.jetstream.publish(request.subject, serialize(request.payload), **params)
-          data = { stream: ack.stream, seq: ack.seq, duplicate: ack.duplicate == true, msg_id: request.msg_id }
-          Success(build_response(request, data:, headers: {}, raw: ack))
+          headers, extra = Wire.jetstream_publish_args(request)
+          return dispatch_jetstream_auto(request, headers) if @mode == :auto && extra.empty? && @client.respond_to?(:request)
+
+          payload = Wire.serialize(request.payload)
+          ack = @client.jetstream.publish(request.subject, payload, header: headers, timeout: request.timeout, **extra)
+          Wire.pub_ack_success(request, ack)
         end
 
-        # Sends a Service API request/reply call and decodes normal or error replies.
+        # Sends a raw NATS request for `:auto` JetStream calls so non-PubAck Service API cutover replies are normalized cleanly.
+        #
+        # @param request [Request] Outbound request.
+        # @param headers [Hash] Outbound headers including translated `Nats-Expected-*` preconditions.
+        #
+        # @return [Dry::Monads::Result]
+        def dispatch_jetstream_auto(request, headers)
+          msg = @client.request(request.subject, Wire.serialize(request.payload), header: headers, timeout: request.timeout)
+          decode_jetstream_reply(request, msg)
+        rescue NATS::IO::NoRespondersError
+          raise NATS::JetStream::Error::NoStreamResponse, 'nats: no response from stream'
+        end
+
+        # Classifies a raw reply received on an `:auto` JetStream dispatch.
+        #
+        # @param request [Request] Outbound request.
+        # @param msg [NATS::Msg] Raw reply message.
+        #
+        # @return [Dry::Monads::Result]
+        def decode_jetstream_reply(request, msg)
+          reply_headers = msg.header.to_h
+          return normalize_service_api_cutover(request, msg, reply_headers) if Wire.service_error?(reply_headers)
+
+          body = Wire.parse_data(msg.data)
+          raise Wire.build_api_error(body) if Wire.jetstream_error_payload?(body, reply_headers)
+          return Wire.pub_ack_success(request, Wire.build_pub_ack(body)) if Wire.pub_ack_payload?(body, reply_headers)
+
+          normalize_service_api_cutover(request, msg, reply_headers, body)
+        end
+
+        # Normalizes an application reply received after a zero-gap JetStream-to-Service-API cutover without resending.
+        #
+        # @param request [Request] Outbound request.
+        # @param msg [NATS::Msg] Raw Service API reply.
+        # @param reply_headers [Hash] Reply headers.
+        # @param body [Object, nil] Already-parsed body, when available.
+        #
+        # @return [Dry::Monads::Result]
+        def normalize_service_api_cutover(request, msg, reply_headers, body = nil)
+          @resolver&.update(request.subject, :service_api, reason: 'received Service API reply on JetStream subject')
+          request.transport = :service_api
+          return Wire.service_error_failure(request, msg, reply_headers) if Wire.service_error?(reply_headers)
+
+          data = body.nil? ? Wire.parse_data(msg.data) : body
+          Wire.success_response(request, data:, headers: reply_headers, raw: msg)
+        end
+
+        # Sends a Service API request/reply call and decodes normal, error, or zero-gap PubAck replies.
         #
         # @param request [Request] Outbound Service API request.
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_service_api(request)
-          msg = @client.request(request.subject, serialize(request.payload), header: request.headers, timeout: request.timeout)
+          msg = @client.request(request.subject, Wire.serialize(request.payload), header: request.headers, timeout: request.timeout)
           headers = msg.header.to_h
-          return service_error_failure(request, msg, headers) if headers[ERROR_HEADER] || headers[ERROR_CODE_HEADER]
+          return Wire.service_error_failure(request, msg, headers) if Wire.service_error?(headers)
 
-          Success(build_response(request, data: parse_data(msg.data), headers:, raw: msg))
+          decode_service_api_reply(request, msg, headers)
+        end
+
+        # Decodes a non-error Service API reply, normalizing confirmed JetStream PubAcks on zero-gap cutover.
+        #
+        # @param request [Request] Outbound request.
+        # @param msg [NATS::Msg] Reply message.
+        # @param headers [Hash] Reply headers.
+        #
+        # @return [Dry::Monads::Success]
+        def decode_service_api_reply(request, msg, headers)
+          body = Wire.parse_data(msg.data)
+          if @mode == :auto && Wire.pub_ack_payload?(body, headers) &&
+             @resolver&.confirm_jetstream(request.subject, expected_stream: body['stream'])
+            request.transport = :jetstream
+            return Wire.pub_ack_success(request, Wire.build_pub_ack(body))
+          end
+
+          Wire.success_response(request, data: body, headers:, raw: msg)
+        end
+
+        # Re-resolves a migrated subject with bounded retries and retries dispatch once on the new transport.
+        #
+        # @param request [Request] Already-transformed outbound request.
+        # @param original_result [Dry::Monads::Failure] Initial migration error result.
+        #
+        # @return [Dry::Monads::Result]
+        def fallback_after_migration(request, original_result)
+          re_resolved = re_resolve_attempt(request, original_result.failure.code.to_s, 0)
+          return re_resolved if re_resolved.is_a?(Dry::Monads::Failure)
+          return original_result unless re_resolved
+
+          request.transport = re_resolved
+          dispatch_attempt(request, 0)
+        end
+
+        # Re-probes transport mapping under the same bounded timeout/IO retry policy as dispatch.
+        #
+        # @param request [Request] Outbound request.
+        # @param reason [String] Migration error code.
+        # @param attempt [Integer] Zero-based retry count.
+        #
+        # @return [Symbol, Dry::Monads::Failure, nil]
+        def re_resolve_attempt(request, reason, attempt)
+          @resolver.re_resolve(request.subject, previous: request.transport, reason:)
+        rescue NATS::Timeout, NATS::IO::Error => e
+          code = e.is_a?(NATS::Timeout) ? :timeout : :transport_error
+          return Wire.failure_response(request, code:, description: e.message, raw: e) if attempt >= @retries
+
+          sleep(@retry_delay) if @retry_delay.positive?
+          re_resolve_attempt(request, reason, attempt + 1)
+        end
+
+        # Routes 5xx JetStream API errors to retries and 4xx precondition/API errors to immediate `Failure`.
+        #
+        # @param request [Request] Outbound request.
+        # @param error [NATS::JetStream::Error::APIError] JetStream API error.
+        # @param attempt [Integer] Zero-based attempt number.
+        #
+        # @return [Dry::Monads::Result]
+        def handle_jetstream_api_error(request, error, attempt)
+          return retry_or_fail(request, :transport_error, error, attempt + 1) if error.code.to_i >= 500
+
+          code = (error.err_code || error.code || :jetstream_api_error).to_s
+          Wire.failure_response(request, code:, description: error.description || error.message, raw: error)
         end
 
         # Retries transient errors up to `@retries` times using the same `Nats-Msg-Id`, or returns `Failure`.
@@ -104,83 +225,10 @@ module Rubyists
         #
         # @return [Dry::Monads::Result] Retried call result or `Failure(ErrorResponse)`.
         def retry_or_fail(request, code, error, failed_attempts)
-          if failed_attempts <= @retries
-            sleep(@retry_delay) if @retry_delay.positive?
-            return dispatch_attempt(request, failed_attempts)
-          end
+          return Wire.failure_response(request, code:, description: error.message, raw: error) if failed_attempts > @retries
 
-          failure_response(request, code:, description: error.message, raw: error)
-        end
-
-        # Wraps a Service API error reply in `Failure(ErrorResponse)`.
-        #
-        # @param request [Request] Outbound request.
-        # @param msg [NATS::Msg] Error reply message.
-        # @param headers [Hash] Reply headers.
-        #
-        # @return [Dry::Monads::Failure] `Failure(ErrorResponse)`.
-        def service_error_failure(request, msg, headers)
-          failure_response(
-            request,
-            code: headers[ERROR_CODE_HEADER] || '500',
-            description: headers[ERROR_HEADER] || 'Service error',
-            data: parse_data(msg.data),
-            headers:,
-            raw: msg,
-          )
-        end
-
-        # Constructs a {Response} struct for a successful delivery.
-        #
-        # @param request [Request] Outbound request.
-        # @param data [Object] Decoded payload or PubAck metadata.
-        # @param headers [Hash] Response headers.
-        # @param raw [Object] Raw `NATS::Msg` or `PubAck`.
-        #
-        # @return [Response]
-        def build_response(request, data:, headers:, raw:)
-          Response.new(data:, headers:, raw:, transport: request.transport, subject: request.subject, msg_id: request.msg_id)
-        end
-
-        # Wraps an error outcome in `Failure(ErrorResponse)`.
-        #
-        # @param request [Request] Outbound request.
-        # @param code [Symbol, String] Error code.
-        # @param description [String] Error description.
-        # @param raw [Object] Underlying exception or reply message.
-        # @param data [Object] Optional parsed error payload.
-        # @param headers [Hash] Optional response headers.
-        #
-        # @return [Dry::Monads::Failure]
-        def failure_response(request, code:, description:, raw:, data: nil, headers: {}) # rubocop:disable Metrics/ParameterLists
-          Failure(ErrorResponse.new(
-            code:, description:, data:, headers:, raw:,
-            transport: request.transport, subject: request.subject, msg_id: request.msg_id
-          ))
-        end
-
-        # Serializes non-String payloads to JSON; preserves String/binary payloads (such as Protobuf) as-is.
-        #
-        # @param payload [Object] Outbound payload.
-        #
-        # @return [String] Wire payload bytes.
-        def serialize(payload)
-          return '' if payload.nil?
-
-          payload.is_a?(String) ? payload : JSON.generate(payload)
-        end
-
-        # Parses JSON response payloads, returning raw String bytes on non-JSON or binary replies.
-        #
-        # @param raw [String, nil] Raw response body.
-        #
-        # @return [Object] Parsed JSON value or raw String.
-        def parse_data(raw)
-          return '' if raw.nil? || raw.empty?
-
-          JSON.parse(raw)
-        rescue JSON::ParserError
-          raw
+          sleep(@retry_delay) if @retry_delay.positive?
+          dispatch_attempt(request, failed_attempts)
         end
       end
     end

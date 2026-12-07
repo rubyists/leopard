@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'open3'
+require 'rbconfig'
 require_relative '../helper'
 require Rubyists::Leopard.libroot / 'leopard/client'
 
@@ -14,7 +16,7 @@ class BinaryCodecMiddleware
     request.payload = "#{@prefix}#{JSON.generate(request.payload)}"
     request.headers['Content-Type'] = 'application/x-protobuf'
     result = @app.call(request)
-    return result unless result.success?
+    return result unless result.success? && result.value!.raw.respond_to?(:data)
 
     Dry::Monads::Success(result.value!.with(data: { decoded: result.value!.raw.data }))
   end
@@ -120,6 +122,99 @@ class LeopardClientTest < Minitest::Test
       sent[:payload] = payload
       sent[:headers] = header.dup
       Struct.new(:data, :header).new(payload, { 'Content-Type' => 'application/x-protobuf' })
+    end
+    nc
+  end
+end
+
+class LeopardClientResilienceTest < Minitest::Test
+  def setup
+    @logger = Object.new
+    @logger.define_singleton_method(:info) { |*, **| nil }
+    @logger.define_singleton_method(:warn) { |*, **| nil }
+    @logger.define_singleton_method(:error) { |*, **| nil }
+  end
+
+  def test_standalone_require_leopard_client_succeeds_in_fresh_process
+    output, status = Open3.capture2(RbConfig.ruby, '-Ilib', '-rleopard/client', '-e', 'print Rubyists::Leopard::Client')
+
+    assert_predicate status, :success?
+    assert_equal 'Rubyists::Leopard::Client', output
+  end
+
+  def test_translates_expected_jetstream_options_to_nats_headers
+    captured = {}
+    client = build_header_capturing_js_client(captured)
+    opts = { expected_stream: 'ORDERS', expected_last_msg_id: 'prev-1', expected_last_subject_sequence: 7 }
+
+    result = client.call('orders.created', { id: 1 }, **opts)
+
+    assert_predicate result, :success?
+    assert_equal({ 'Nats-Expected-Stream' => 'ORDERS', 'Nats-Expected-Last-Msg-Id' => 'prev-1',
+                   'Nats-Expected-Last-Subject-Sequence' => '7' }, captured[:header].slice(*expected_header_names))
+    assert_empty captured[:extra]
+  end
+
+  def test_initial_resolution_timeout_retries_returns_failure_and_leaves_subject_uncached
+    probes = 0
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) && raise(NATS::Timeout, 'probe timeout') }
+    client = Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), retries: 1, retry_delay: 0, logger: @logger)
+
+    result = client.call('orders.created', { id: 1 })
+    client.call('orders.created', { id: 1 })
+
+    assert_predicate result, :failure?
+    assert_equal [:timeout, 4], [result.failure.code, probes]
+  end
+
+  def test_migration_fallback_runs_middleware_once_without_double_encoding
+    sent_payloads = []
+    client = build_migrating_client(sent_payloads) do |cfg|
+      cfg.use BinaryCodecMiddleware, prefix: 'PROTO:'
+    end
+
+    result = client.call('orders.created', { v: 1 })
+
+    assert_predicate result, :success?
+    assert_equal ['PROTO:{"v":1}', 'PROTO:{"v":1}'], sent_payloads
+    assert_equal :jetstream, result.value!.transport
+  end
+
+  private
+
+  def expected_header_names
+    %w[Nats-Expected-Stream Nats-Expected-Last-Msg-Id Nats-Expected-Last-Subject-Sequence]
+  end
+
+  def build_header_capturing_js_client(captured)
+    js = Object.new
+    js.define_singleton_method(:publish) do |_sub, _data, header:, timeout:, **extra|
+      _ = timeout
+      captured[:header] = header
+      captured[:extra] = extra
+      NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate: false)
+    end
+    Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :jetstream, logger: @logger)
+  end
+
+  def build_migrating_client(sent_payloads, &)
+    probes = 0
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) == 1 ? raise(NATS::JetStream::Error::NotFound) : 'ORDERS' }
+    nc = build_migrating_nc(js, sent_payloads)
+    Rubyists::Leopard::Client.new(client: nc, transport: :auto, logger: @logger, &)
+  end
+
+  def build_migrating_nc(jetstream, sent_payloads)
+    calls = 0
+    nc = Object.new
+    nc.define_singleton_method(:jetstream) { jetstream }
+    nc.define_singleton_method(:request) do |_sub, payload, **|
+      sent_payloads << payload
+      raise NATS::IO::NoRespondersError if (calls += 1) == 1
+
+      Struct.new(:data, :header).new('{"stream":"ORDERS","seq":2}', {})
     end
     nc
   end

@@ -8,6 +8,7 @@ require_relative 'transports'
 require_relative 'message_wrapper'
 require_relative 'client/request'
 require_relative 'client/response'
+require_relative 'client/wire'
 require_relative 'client/transport_resolver'
 require_relative 'client/dispatcher'
 
@@ -24,9 +25,6 @@ module Rubyists
 
       # Default NATS connection options for long-running clients (unlimited reconnect attempts).
       DEFAULT_NATS_OPTS = { reconnect: true, max_reconnect_attempts: -1 }.freeze
-
-      # Error codes that trigger self-healing transport cache invalidation in `:auto` mode.
-      MIGRATION_ERROR_CODES = %i[no_responders no_stream_response].freeze
 
       # @!attribute [r] logger
       #
@@ -119,9 +117,8 @@ module Rubyists
       def call(subject, payload = nil, headers: {}, msg_id: nil, transport: nil, timeout: @timeout, **options) # rubocop:disable Metrics/ParameterLists
         full_subject = @prefix ? "#{@prefix}.#{subject}" : subject.to_s
         mode = transport.nil? ? @transport : normalize_transport!(transport)
-        resolved = mode == :auto ? @resolver.resolve(full_subject) : mode
-        request = build_request(full_subject, payload, headers:, msg_id:, transport: resolved, timeout:, options:)
-        execute_with_migration_fallback(request, mode)
+        request = build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, options:)
+        run_middleware(request, mode)
       end
 
       # Clears all cached `subject -> transport` mappings.
@@ -208,30 +205,14 @@ module Rubyists
         Request.new(subject:, payload:, headers: merged, transport:, msg_id: effective_id, timeout:, options:)
       end
 
-      # Runs middleware + dispatch, re-resolving once if an auto-resolved subject migrated transports.
-      #
-      # @param request [Request] Prepared outbound request.
-      # @param mode [Symbol] Requested mode (`:auto`, `:service_api`, or `:jetstream`).
-      #
-      # @return [Dry::Monads::Result]
-      def execute_with_migration_fallback(request, mode)
-        result = run_middleware(request)
-        return result unless mode == :auto && result.failure? && MIGRATION_ERROR_CODES.include?(result.failure.code)
-
-        re_resolved = @resolver.re_resolve(request.subject, previous: request.transport, reason: result.failure.code.to_s)
-        return result unless re_resolved
-
-        request.transport = re_resolved
-        run_middleware(request)
-      end
-
       # Executes the composed client middleware stack around {Dispatcher}.
       #
       # @param request [Request] Outbound request.
+      # @param mode [Symbol] Requested transport mode (`:auto`, `:service_api`, or `:jetstream`).
       #
       # @return [Dry::Monads::Result]
-      def run_middleware(request)
-        terminal = Dispatcher.new(client: @nc, retries: @retries, retry_delay: @retry_delay)
+      def run_middleware(request, mode)
+        terminal = Dispatcher.new(client: @nc, resolver: @resolver, mode:, retries: @retries, retry_delay: @retry_delay)
         stack = @middleware.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
           kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
         end

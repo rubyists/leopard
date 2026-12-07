@@ -201,3 +201,100 @@ class ClientAutoTransportIntegrationTest < Minitest::Test
     nil
   end
 end
+
+class ClientCutoverAndExpectationsIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_enforces_jetstream_expected_stream_and_sequence_preconditions
+    names = build_names
+    create_stream(names)
+    outcomes = run_precondition_calls(new_client, names)
+
+    assert_equal [true, true, true], outcomes
+    assert_equal 1, @jetstream.stream_info(names[:stream]).state.messages
+  end
+
+  def test_zero_gap_cutover_from_service_api_to_jetstream_normalizes_without_resending
+    names = build_names
+    worker = start_counting_service_api(names, Queue.new)
+    transports, seqs = run_service_api_to_js_cutover(new_client, worker, names)
+
+    assert_equal %i[service_api jetstream jetstream], transports
+    assert_equal [1, 2], seqs
+    assert_equal 2, @jetstream.stream_info(names[:stream]).state.messages
+  end
+
+  def test_zero_gap_cutover_from_jetstream_to_service_api_normalizes_without_resending
+    executions = Queue.new
+    names = build_names
+    create_stream(names)
+    summary = run_js_to_service_api_cutover(new_client, names, executions)
+
+    assert_equal [:jetstream, :service_api, { 'handled' => 2 }], summary
+    assert_equal 2, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
+    assert_empty executions
+  end
+
+  private
+
+  def run_precondition_calls(client, names)
+    wrong_stream = client.call(names[:subject], { n: 1 }, expected_stream: 'WRONG_STREAM')
+    first_ok = client.call(names[:subject], { n: 1 }, expected_stream: names[:stream], expected_last_subject_sequence: 0)
+    wrong_seq = client.call(names[:subject], { n: 2 }, expected_last_subject_sequence: 0)
+    [wrong_stream.failure?, first_ok.success?, wrong_seq.failure?]
+  end
+
+  def run_service_api_to_js_cutover(client, worker, names)
+    first = client.call(names[:subject], { step: 1 })
+    switch_service_api_to_jetstream(worker, names)
+    second = client.call(names[:subject], { step: 2 })
+    third = client.call(names[:subject], { step: 3 })
+    [[first, second, third].map { |r| r.value!.transport }, [second.value!.data[:seq], third.value!.data[:seq]]]
+  end
+
+  def run_js_to_service_api_cutover(client, names, executions)
+    first = client.call(names[:subject], { step: 1 })
+    switch_jetstream_to_service_api(names, executions)
+    second = client.call(names[:subject], { step: 2 })
+    [first.value!.transport, second.value!.transport, second.value!.data]
+  end
+
+  def switch_service_api_to_jetstream(worker, names)
+    worker.stop
+    @workers.delete(worker)
+    create_stream(names)
+  end
+
+  def switch_jetstream_to_service_api(names, executions)
+    @jetstream.delete_stream(names[:stream])
+    @streams.delete(names[:stream])
+    start_counting_service_api(names, executions)
+  end
+
+  def start_counting_service_api(names, executions)
+    klass = build_counting_service_class(names, executions)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    @workers << worker
+    worker
+  end
+
+  def build_counting_service_class(names, executions)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.endpoint(:events, subject: names[:subject], &counting_handler(executions))
+    klass
+  end
+
+  def counting_handler(executions)
+    lambda do |msg|
+      executions << msg.data['step']
+      Dry::Monads::Success(handled: msg.data['step'])
+    end
+  end
+end
