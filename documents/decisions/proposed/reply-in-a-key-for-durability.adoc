@@ -10,7 +10,7 @@
 Today Leopard supports two messaging modes:
 
 * *Service API* — synchronous request/reply returning the handler's payload, but ephemeral (lost if workers are unavailable or the caller disconnects)
-* *JetStream* — durable queuing and at-least-once / exactly-once execution, but callers only receive the broker's `PubAck` (`stream`, `seq`, `duplicate`, `msg_id`) and not the handler's return value
+* *JetStream* — durable queuing and at-least-once execution (effectively-once when paired with `IdempotencyMiddleware`), but callers only receive the broker's `PubAck` (`stream`, `seq`, `duplicate`, `msg_id`) and not the handler's return value
 
 Some workflows (durable commands, payment/provisioning calls, async `202 Accepted` + poll) need both JetStream durability and the handler's eventual result. Using an ephemeral `_INBOX.*` reply subject drops replies across client disconnects, while managing a separate JetStream reply stream adds consumer and retention overhead.
 
@@ -25,8 +25,8 @@ Introduce opt-in durable replies for JetStream endpoints backed by a NATS JetStr
 * *Wire headers*: Client stamps `Leopard-Reply-Bucket` (optional override) and `Leopard-Reply-Key` (default `<client_id>.<msg_id>`) alongside `Nats-Msg-Id`
 * *Server write-before-ack*: On JetStream endpoints, when reply headers are present, Leopard writes `{ status, data/error, headers }` to the reply KV key before `ack_sync` (with bucket TTL or per-message `Nats-TTL` on NATS >= 2.11)
 * *Idempotency synergy*: When `IdempotencyMiddleware` is active, replayed completions also populate or reuse the reply key so retried callers still receive the cached result
-* *Single per-client watcher*: Each `Client` opens one lazy `kv.watch("<client_id>.*")` multiplexed into an in-memory `Hash{ msg_id => Queue }` rather than calling `kv.watch` per request, avoiding JetStream ordered-consumer churn on the broker
-* *Reconnect fallback*: If the watcher reconnects or misses an update, pending waiters fall back to `kv.get`
+* *One watcher per `(client, bucket)` pair*: Because each NATS KV bucket is backed by its own `KV_<bucket>` stream, each `Client` lazily opens one `kv.watch("<client_id>.*")` subscription per distinct reply bucket used and routes updates by `[bucket, msg_id]` into an in-memory waiter map rather than calling `kv.watch` per request, avoiding JetStream ordered-consumer churn on the broker
+* *Reconnect fallback*: If a watcher reconnects or misses an update, pending waiters fall back to `kv.get`
 
 == Consequences
 
@@ -34,7 +34,7 @@ Introduce opt-in durable replies for JetStream endpoints backed by a NATS JetStr
 
 * Eliminates subscribe-before-publish race conditions because replies persist in KV until TTL expiry
 * Survives client disconnects and restarts without custom reply streams or manual cleanup
-* Avoids per-request JetStream consumer creation by multiplexing one watcher per client instance
+* Avoids per-request JetStream consumer creation by multiplexing one watcher per client/bucket pair
 * Preserves zero-overhead `PubAck`-only behavior for default JetStream event publishing and multi-consumer fan-out
 
 === Trade-offs
