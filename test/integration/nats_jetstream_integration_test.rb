@@ -275,13 +275,24 @@ class NatsJetstreamExactlyOnceIntegrationTest < Minitest::Test
   def test_slow_handler_stays_in_progress_and_processes_strictly_once
     attempts = Queue.new
     names = build_names
-    build_worker(names) do |msg|
-      sleep 1.6
-      attempts << msg.metadata.num_delivered
-      Dry::Monads::Success(msg.data)
-    end
+    create_stream(names)
+    klass = build_service_class(names, &slow_once_handler(attempts))
+    2.times { start_worker(klass, names) }
 
     publish(names[:subject], { slow: true })
+
+    assert_equal 1, pop_event(attempts)
+    refute_event(attempts)
+  end
+
+  def test_existing_consumer_ack_wait_drives_heartbeat_for_competing_workers
+    attempts = Queue.new
+    names = build_names
+    precreate_short_ack_wait_consumer(names)
+    klass = build_service_class(names, extra_opts: { consumer: nil }, &slow_once_handler(attempts))
+    2.times { start_worker(klass, names) }
+
+    publish(names[:subject], { existing: true })
 
     assert_equal 1, pop_event(attempts)
     refute_event(attempts)
@@ -312,6 +323,22 @@ class NatsJetstreamExactlyOnceIntegrationTest < Minitest::Test
   end
 
   private
+
+  def slow_once_handler(attempts)
+    lambda do |msg|
+      sleep 1.6
+      attempts << msg.metadata.num_delivered
+      Dry::Monads::Success(msg.data)
+    end
+  end
+
+  def precreate_short_ack_wait_consumer(names)
+    create_stream(names)
+    @jetstream.add_consumer(
+      names[:stream],
+      { durable_name: names[:durable], filter_subject: names[:subject], ack_policy: 'explicit', ack_wait: 1, max_deliver: 5 },
+    )
+  end
 
   def start_drain_worker
     started = Queue.new
@@ -387,7 +414,7 @@ class NatsJetstreamTransportSwitchIntegrationTest < Minitest::Test
     create_stream(names, subjects: [subject])
     worker = build_grouped_jetstream_class(names, received).new
     worker.setup_worker(nats_url: NatsJetstreamBrokerHelpers::NATS_URL)
-    wait_for_consumer(names, durable: "leopard_grp_#{names[:token]}-feline-sound")
+    wait_for_consumer(names, durable: Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name(subject))
     @workers << worker
   end
 
