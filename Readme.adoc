@@ -14,6 +14,7 @@ minimal DSL for defining endpoints and middleware.
 
 * Declarative endpoint definitions with `#endpoint`
 * Pluggable transport layer via `#transport` (`:service_api` default, or `:jetstream` for durable pull consumers with `ack_sync` double-ack and lease heartbeating)
+* Drop-in `Rubyists::Leopard::Client` with subject-derived `:jetstream` / `:service_api` transport, persistent caching, `Nats-Msg-Id` deduplication, and Rack-style client middleware
 * Grouping of endpoints with `#group` (supported across both Service API and JetStream transports)
 * Simple concurrency via `#run` with a configurable number of instances
 * JSON aware message wrapper that gracefully handles parse errors and exposes JetStream `msg_id` / `metadata`
@@ -216,6 +217,43 @@ end
 * Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
 * *Lease boundaries and external side effects:* a crash between a handler's side effect and `store.complete` leaves the key `in_progress` until `lease_ttl` expires, after which redelivery takes over and re-executes the handler; a handler that outlives `lease_ttl` can also be taken over while still running (its late `store.complete` is rejected by CAS). Size `lease_ttl` safely above max handler runtime, and guard external side effects with their own idempotency key or transactional coordination
 * Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
+
+== Client (`Rubyists::Leopard::Client`)
+
+`Rubyists::Leopard::Client` pairs symmetrically with `NatsApiServer` and `IdempotencyMiddleware`
+to complete end-to-end exactly-once client and server messaging:
+
+[source,ruby]
+----
+client = Rubyists::Leopard::Client.new(
+  nats_url: 'nats://localhost:4222',
+  prefix: 'billing',
+  retries: 2,
+  retry_delay: 0.1,
+) do |c|
+  c.use ProtobufClientMiddleware
+end
+
+case client.call(:charge, { account_id: 42, amount: 500 }, msg_id: 'charge-42-1')
+in Dry::Monads::Success(response)
+  puts "Handled via #{response.transport}: #{response.data.inspect}"
+in Dry::Monads::Failure(error)
+  warn "Failed (#{error.code}): #{error.description}"
+end
+----
+
+* **Subject-derived transport (`transport: :auto` default):** probes JetStream once on the first
+  `#call` for a subject, logs the selected transport and reason, and caches the mapping so
+  subsequent calls do zero stream checks (with self-healing re-resolution if a subject migrates
+  between Service API and JetStream, plus explicit `transport: :service_api | :jetstream` override)
+* **Uniform `Success(Client::Response)` / `Failure(Client::ErrorResponse)` results:** parses JSON
+  replies, decodes Service API error headers, and wraps JetStream `PubAck` metadata
+* **Exactly-once publish safety:** attaches `Nats-Msg-Id` (caller-provided `msg_id:` or generated
+  UUID) and reuses it across retries
+* **Client middleware (`#use`):** transforms outbound `Client::Request` payloads/headers (e.g.
+  Protobuf encoding) and inbound `Client::Response` objects (e.g. Protobuf decoding)
+* **Long-running resilience:** owned connections default to `reconnect: true` and
+  `max_reconnect_attempts: -1` with SemanticLogger disconnect/reconnect callbacks
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.
