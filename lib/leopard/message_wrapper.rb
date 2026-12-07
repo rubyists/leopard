@@ -6,6 +6,9 @@ module Rubyists
   module Leopard
     # Wraps a raw NATS message with parsed payload and convenience response helpers.
     class MessageWrapper
+      # Header name used by NATS JetStream for publisher message deduplication.
+      MSG_ID_HEADER = 'Nats-Msg-Id'
+
       # @!attribute [r] raw
       #
       # @return [NATS::Message] The original NATS message.
@@ -27,6 +30,26 @@ module Rubyists
         @headers = nats_msg.header.to_h
       end
 
+      # Returns the NATS deduplication message ID (`Nats-Msg-Id` header), when present.
+      #
+      # @return [String, nil] The message ID header value, or `nil` when absent.
+      def msg_id
+        headers[MSG_ID_HEADER]
+      end
+
+      # Returns JetStream delivery metadata for JetStream messages, or `nil` for non-JetStream messages.
+      #
+      # @return [Object, nil] JetStream message metadata, or `nil` when unavailable.
+      def metadata
+        return nil unless raw.respond_to?(:metadata)
+
+        raw.metadata
+      rescue StandardError => e
+        return nil if not_jetstream_message_error?(e)
+
+        raise
+      end
+
       # @param payload [Object] The payload to respond with.
       #
       # @return [void]
@@ -43,6 +66,15 @@ module Rubyists
       end
 
       private
+
+      # Checks whether an error indicates that a NATS message is not a JetStream delivery.
+      #
+      # @param error [StandardError] The rescued exception.
+      #
+      # @return [Boolean] `true` if the error is `NATS::JetStream::Error::NotJSMessage`.
+      def not_jetstream_message_error?(error)
+        defined?(NATS::JetStream::Error::NotJSMessage) && error.is_a?(NATS::JetStream::Error::NotJSMessage)
+      end
 
       # Parses the raw data from the NATS message.
       # Assumes the data is in JSON format.
