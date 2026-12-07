@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'dry/configurable'
+require 'pathname'
 require 'semantic_logger'
 
 module Rubyists
