@@ -17,7 +17,7 @@ minimal DSL for defining endpoints and middleware.
 * Grouping of endpoints with `#group` (supported across both Service API and JetStream transports)
 * Simple concurrency via `#run` with a configurable number of instances
 * JSON aware message wrapper that gracefully handles parse errors and exposes JetStream `msg_id` / `metadata`
-* Middleware support using `#use` across both transports
+* Middleware support using `#use` across both transports, including built-in `IdempotencyMiddleware` (defaulting to NATS KV)
 * Railway Oriented Design, using {dry-monads} for success and failure handling
 * {dry-configurable} settings container
 * `#logger` defaults to SemanticLogger (adjustable as the `#logger=` setting)
@@ -183,13 +183,37 @@ Leopard's JetStream transport enforces strict consumer-side delivery and acknowl
   finish before unsubscribing and closing the NATS connection
 * **`nak` on `Failure`** (`nak_delay:` is optional) and **`term` on unhandled exceptions**
 
-Full end-to-end exactly-once processing also requires deduplicating side effects across crashes
-between handler execution and `ack_sync`:
+Full end-to-end exactly-once processing pairs this transport with `IdempotencyMiddleware` to
+deduplicate side effects across crashes between handler execution and `ack_sync`:
 
 * Configure the JetStream stream with a `duplicate_window` (and `retention: :workqueue` where appropriate)
 * Set a deterministic `Nats-Msg-Id` header when publishing
-* Pair this transport with an idempotency middleware keyed by `msg.msg_id` / `msg.metadata`
-  (see `documents/idempotency-middleware.adoc` for the upcoming NATS KV idempotency middleware)
+* Add `use Rubyists::Leopard::IdempotencyMiddleware` (defaults to a NATS KV store on the worker's existing connection)
+
+=== Idempotency Middleware (NATS KV Default, Pluggable Store)
+
+[source,ruby]
+----
+class BillingListener
+  include Rubyists::Leopard::NatsApiServer
+
+  transport :jetstream
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'billing_idempotency',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'billing.charge', durable: 'billing-charge-worker' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+----
+
+* Uses `msg.msg_id` (`Nats-Msg-Id`), falling back to JetStream `<stream>:<stream_seq>`, or a custom `key:` proc
+* Marks completion in the store strictly *before* `ack_sync` runs so a crash before `ack_sync` never re-executes side effects
+* Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
+* Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.
