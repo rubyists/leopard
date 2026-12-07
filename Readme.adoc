@@ -13,11 +13,11 @@ minimal DSL for defining endpoints and middleware.
 == Features
 
 * Declarative endpoint definitions with `#endpoint`.
-* Declarative JetStream pull consumers with `#jetstream_endpoint`.
-* Grouping of endpoints with `#group`
+* Pluggable transport layer via `#transport` (`:service_api` default, or `:jetstream` for durable pull consumers with strict exactly-once processing).
+* Grouping of endpoints with `#group` (supported across both Service API and JetStream transports).
 * Simple concurrency via `#run` with a configurable number of instances.
-* JSON aware message wrapper that gracefully handles parse errors.
-* Middleware support using `#use`.
+* JSON aware message wrapper that gracefully handles parse errors and exposes JetStream `msg_id` / `metadata`.
+* Middleware support using `#use` across both transports.
 * Railway Oriented Design, using {dry-monads} for success and failure handling.
 * {dry-configurable} settings container.
 * `#logger` defaults to SemanticLogger (adjustable as the `#logger=` setting)
@@ -110,44 +110,84 @@ end
 The policy is called before Leopard responds with the failure payload. It must
 not change the response: every failure still uses `respond_with_error`.
 
-== JetStream Pull Consumers
+== Transports & JetStream Pull Consumers
 
-Leopard can also bind JetStream pull consumers through the same middleware and `Dry::Monads::Result`
-handler contract used by request/reply endpoints.
+By default, Leopard listeners use the `:service_api` transport (NATS Service API request/reply).
+You can switch an entire listener to durable JetStream pull consumers using the top-level
+`transport :jetstream` DSL declaration while keeping the exact same `endpoint`, `group`, `use`
+middleware, `MessageWrapper`, and `Dry::Monads::Result` handler contract:
 
 [source,ruby]
 ----
 class EventConsumer
   include Rubyists::Leopard::NatsApiServer
 
-  jetstream_endpoint(
+  transport :jetstream,
+    batch: 1,
+    fetch_timeout: 5,
+    ack_sync_timeout: 5,
+    consumer: { ack_wait: 30, max_deliver: 5 }
+
+  use LoggerMiddleware
+
+  endpoint(
     :events,
-    stream: 'EVENTS',
     subject: 'events.created',
     durable: 'events-created-worker',
-    consumer: { max_deliver: 5 },
-    batch: 5,
-    fetch_timeout: 1,
     nak_delay: 2,
   ) do |msg|
     Success(msg.data)
   end
 end
+
+# `service_opts:` is optional for pure JetStream listeners (no `$SRV.*` service is registered)
+EventConsumer.run(nats_url: 'nats://localhost:4222', instances: 4)
 ----
 
+You can also switch transports per-endpoint (`endpoint :events, transport: :jetstream, ...`)
+or at runtime (`MyListener.run(nats_url: '...', transport: :jetstream)`). Precedence is:
+`endpoint(..., transport:)` > `run`/`setup_worker(..., transport:)` > top-level `transport` > `:service_api`.
+
+[NOTE]
+====
+The legacy `jetstream_endpoint` helper remains supported for backwards compatibility and emits
+a deprecation warning advising migration to `transport :jetstream` with `endpoint` (or
+`endpoint(..., transport: :jetstream)`).
+====
+
+=== Durable Consumers & Consumer Configuration
+
+JetStream endpoints are durable-only in this release (`durable: false` raises
+`Rubyists::Leopard::ConfigurationError`). When `durable:` is omitted (or `true`), Leopard derives
+a NATS-safe durable name from the resolved subject (including any `group:` prefixes).
+`stream:` is optional: when omitted, `nats-pure` resolves the stream from the subject automatically.
+
 Any configuration options available for JetStream consumers can be passed via snakeified keys
-in the `consumer` hash, with the exception of `durable_name`, `filter_subject` and `ack_policy`.
-`durable_name` and `filter_subject` are both derived from the endpoint, and `ack_policy` is always
-set to `explicit`.
+in the `consumer` hash, with the exception of `durable_name`, `filter_subject`, and `ack_policy`.
+`durable_name` and `filter_subject` are derived from the endpoint, and `ack_policy` is always
+enforced as `explicit`.
 
 {jetstream-consumer-config}
 
-JetStream handlers receive the same `Rubyists::Leopard::MessageWrapper` as service endpoints.
-Leopard will:
+=== Strict Exactly-Once Processing
 
-* `ack` on `Success`
-* `nak` on `Failure` (`nak_delay:` is optional)
-* `term` on unhandled exceptions
+Leopard's JetStream transport enforces strict consumer-side exactly-once discipline by default:
+
+* **Double-Ack (`ack_sync`) on `Success`:** waits for JetStream server confirmation (timeout via
+  `ack_sync_timeout: 5`; opt into async ack only with `ack_mode: :async`).
+* **Automatic `in_progress` Heartbeating:** extends `ack_wait` at `ack_wait / 2` seconds while a
+  handler runs so slow handlers do not trigger premature duplicate deliveries (override via
+  `in_progress_interval:` or disable with `in_progress_interval: false`).
+* **Single-Message Pull Default (`batch: 1`):** avoids buffering unacknowledged batches in memory.
+* **Drain-First Shutdown:** stops new fetches and waits for in-flight handlers and `ack_sync` to
+  finish before unsubscribing and closing the NATS connection.
+* **`nak` on `Failure`** (`nak_delay:` is optional) and **`term` on unhandled exceptions**.
+
+For end-to-end exactly-once side effects across worker crashes:
+
+* Configure the JetStream stream with a `duplicate_window` (and `retention: :workqueue` where appropriate).
+* Set a deterministic `Nats-Msg-Id` header when publishing.
+* Use `msg.msg_id` and `msg.metadata` in a Leopard `use` middleware backed by an idempotency store.
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.

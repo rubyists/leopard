@@ -3,26 +3,28 @@
 
 require_relative '../lib/leopard/nats_api_server'
 
-# Example JetStream worker for async event processing.
+# Example JetStream worker for async event processing with strict exactly-once semantics.
 class EventConsumer
   include Rubyists::Leopard::NatsApiServer
 
   config.logger = SemanticLogger[:EventConsumer]
 
-  jetstream_endpoint(
-    :events,
-    stream: 'EVENTS',
-    subject: 'events.created',
-    durable: 'events-created-worker',
+  transport :jetstream,
+    batch: 1,
+    fetch_timeout: 1,
+    ack_sync_timeout: 5,
     consumer: {
       ack_wait: 30,
       max_deliver: 5,
-    },
-    batch: 5,
-    fetch_timeout: 1,
+    }
+
+  endpoint(
+    :events,
+    subject: 'events.created',
+    durable: 'events-created-worker',
     nak_delay: 2,
   ) do |msg|
-    logger.info 'Processing event', data: msg.data
+    logger.info 'Processing event', data: msg.data, msg_id: msg.msg_id
     Success(msg.data)
   rescue StandardError => e
     Failure(error: e.message, data: msg.data)
@@ -35,10 +37,6 @@ if __FILE__ == $PROGRAM_NAME
   SemanticLogger.add_appender(io: $stdout, formatter: :color)
   EventConsumer.run(
     nats_url: 'nats://localhost:4222',
-    service_opts: {
-      name: 'example.event_consumer',
-      version: '1.0.0',
-    },
     instances: ENV.fetch('EVENT_CONSUMER_INSTANCES', '1').to_i,
   )
 end
