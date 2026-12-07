@@ -1,0 +1,80 @@
+# frozen_string_literal: true
+
+require 'json'
+require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/message_wrapper'
+require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_reply_store'
+
+class NatsJetstreamReplyStoreTest < Minitest::Test
+  def setup
+    @puts = []
+    @warnings = []
+    @buckets = {}
+    @jetstream = build_fake_jetstream
+    @logger = Object.new
+    @logger.define_singleton_method(:warn) { |*args, **kw| @warnings_ref << [args, kw] }
+    @logger.instance_variable_set(:@warnings_ref, @warnings)
+    @store = Rubyists::Leopard::NatsJetstreamReplyStore.new(jetstream: @jetstream, logger: @logger)
+  end
+
+  def test_skips_kv_write_when_reply_key_header_is_absent
+    wrapper = build_wrapper('Nats-Msg-Id' => 'msg-1')
+
+    assert_nil @store.write_success(wrapper, { ok: true })
+    assert_empty @puts
+  end
+
+  def test_writes_success_envelope_with_filtered_headers_to_requested_bucket
+    headers = { 'Leopard-Reply-Key' => 'cli1.msg-1', 'Leopard-Reply-Bucket' => 'custom_replies', 'Nats-Msg-Id' => 'm1', 'X-Trace' => 'abc' }
+    @store.write_success(build_wrapper(headers), { charged: 50 })
+
+    bucket, key, payload = @puts.first
+
+    assert_equal %w[custom_replies cli1.msg-1], [bucket, key]
+    assert_equal({ 'status' => 'ok', 'data' => { 'charged' => 50 }, 'headers' => { 'X-Trace' => 'abc' } }, JSON.parse(payload))
+  end
+
+  def test_writes_failure_envelope_from_hash_and_string
+    wrapper = build_wrapper('Leopard-Reply-Key' => 'cli1.msg-2')
+    @store.write_failure(wrapper, { code: 422, description: 'bad amount', data: { field: 'amount' } })
+    @store.write_failure(wrapper, 'retry exhausted')
+
+    first = JSON.parse(@puts[0][2])
+    second = JSON.parse(@puts[1][2])
+
+    assert_equal ['error', '422', 'bad amount', { 'field' => 'amount' }], first.values_at('status', 'code', 'description', 'data')
+    assert_equal %w[error 500], second.values_at('status', 'code')
+  end
+
+  def test_ignores_invalid_bucket_or_key_with_warning
+    @store.write_success(build_wrapper('Leopard-Reply-Key' => '.bad', 'Leopard-Reply-Bucket' => 'leopard_replies'), :ok)
+    @store.write_success(build_wrapper('Leopard-Reply-Key' => 'cli1.ok', 'Leopard-Reply-Bucket' => 'bad.bucket'), :ok)
+
+    assert_empty @puts
+    assert_equal 2, @warnings.size
+  end
+
+  private
+
+  def build_wrapper(headers)
+    raw = Struct.new(:data, :header).new('{}', headers)
+    Rubyists::Leopard::MessageWrapper.new(raw)
+  end
+
+  def build_fake_jetstream
+    puts_ref = @puts
+    buckets_ref = @buckets
+    kv_maker = method(:build_fake_kv)
+    js = Object.new
+    js.define_singleton_method(:key_value) do |name|
+      buckets_ref[name] ||= kv_maker.call(name, puts_ref)
+    end
+    js
+  end
+
+  def build_fake_kv(name, puts_ref)
+    kv = Object.new
+    kv.define_singleton_method(:put) { |key, value| (puts_ref << [name, key, value]) && puts_ref.size }
+    kv
+  end
+end
