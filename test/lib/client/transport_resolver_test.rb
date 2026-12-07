@@ -55,4 +55,46 @@ class ClientTransportResolverTest < Minitest::Test
 
     assert_equal [:jetstream, 3], [resolver.resolve('orders.created'), probes]
   end
+
+  def test_concurrent_first_calls_share_a_single_probe_per_subject
+    probes = 0
+    started = Queue.new
+    release = Queue.new
+    js = build_gated_js(started, release) { (probes += 1) && 'ORDERS' }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
+
+    threads = Array.new(5) { Thread.new { resolver.resolve('orders.created') } }
+    started.pop
+    sleep 0.05
+    release << true
+
+    assert_equal [Array.new(5, :jetstream), 1], [threads.map(&:value), probes]
+  end
+
+  def test_stale_in_flight_probe_does_not_overwrite_post_invalidation_cache
+    started = Queue.new
+    release = Queue.new
+    js = build_gated_js(started, release) { 'ORDERS' }
+    resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
+
+    t1 = Thread.new { resolver.resolve('orders.created') }
+    started.pop
+    resolver.update('orders.created', :service_api, reason: 'cutover')
+    release << true
+    t1.join
+
+    assert_equal :service_api, resolver.resolve('orders.created')
+  end
+
+  private
+
+  def build_gated_js(started, release)
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) do |_|
+      started << true
+      release.pop
+      yield
+    end
+    js
+  end
 end

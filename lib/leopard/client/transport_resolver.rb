@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'transport_cache'
+
 module Rubyists
   module Leopard
     class Client
@@ -16,10 +18,7 @@ module Rubyists
         def initialize(jetstream:, logger:, resolution_ttl: nil, clock: -> { Time.now.to_f })
           @jetstream = jetstream
           @logger = logger
-          @resolution_ttl = resolution_ttl
-          @clock = clock
-          @cache = {}
-          @mutex = Mutex.new
+          @cache = TransportCache.new(ttl: resolution_ttl, clock:)
         end
 
         # Returns the resolved transport (`:jetstream` or `:service_api`) for a subject.
@@ -30,13 +29,12 @@ module Rubyists
         #
         # @return [Symbol] `:jetstream` or `:service_api`.
         def resolve(subject)
-          cached = cached_transport(subject)
+          return resolve_uncached(subject) if @cache.disabled?
+
+          cached, generation, cond = @cache.fetch_or_claim(subject)
           return cached if cached
 
-          transport, reason = probe_subject(subject)
-          store_transport(subject, transport)
-          log_resolution(subject, transport, reason)
-          transport
+          execute_probe(subject, generation, cond)
         end
 
         # Removes a cached subject entry so the next call re-probes JetStream.
@@ -46,10 +44,38 @@ module Rubyists
         #
         # @return [void]
         def invalidate(subject, reason: nil)
-          removed = @mutex.synchronize { @cache.delete(subject) }
-          return unless removed
+          return unless @cache.delete(subject)
 
           @logger.info 'Invalidated cached client transport', subject:, reason:
+        end
+
+        # Stores an observed transport for a subject and advances its generation.
+        #
+        # @param subject [String] Subject to update.
+        # @param transport [Symbol] Observed transport (`:jetstream` or `:service_api`).
+        # @param reason [String] Human-readable reason logged for diagnostics.
+        #
+        # @return [Symbol] The stored transport.
+        def update(subject, transport, reason:)
+          @cache.write(subject, transport)
+          log_resolution(subject, transport, reason)
+          transport
+        end
+
+        # Verifies that `expected_stream` captures `subject` on JetStream and updates the cache if confirmed.
+        #
+        # @param subject [String] Subject to verify.
+        # @param expected_stream [String] Stream name reported by a candidate PubAck.
+        #
+        # @return [Boolean] `true` if JetStream confirmed `expected_stream` captures `subject`.
+        def confirm_jetstream(subject, expected_stream:)
+          stream = jetstream_client.find_stream_name_by_subject(subject)
+          return false unless stream == expected_stream
+
+          update(subject, :jetstream, reason: "captured by stream #{stream}")
+          true
+        rescue NATS::Error
+          false
         end
 
         # Invalidates a subject and re-probes; leaves it uncached if the resolved transport did not change.
@@ -72,49 +98,36 @@ module Rubyists
         #
         # @return [void]
         def clear!
-          @mutex.synchronize { @cache.clear }
+          @cache.clear!
         end
 
         private
 
-        # Looks up a valid cached transport for a subject, or returns `nil` on miss/expiry.
+        # Resolves a subject directly when caching is disabled (`resolution_ttl: false`).
         #
-        # @param subject [String] Subject key.
+        # @param subject [String] Target subject.
         #
-        # @return [Symbol, nil] Cached transport or `nil`.
-        def cached_transport(subject)
-          return nil if @resolution_ttl == false
-
-          @mutex.synchronize do
-            entry = @cache[subject]
-            return nil unless entry
-            return entry[:transport] unless expired?(entry)
-
-            @cache.delete(subject)
-            nil
-          end
+        # @return [Symbol]
+        def resolve_uncached(subject)
+          transport, reason = probe_subject(subject)
+          log_resolution(subject, transport, reason)
+          transport
         end
 
-        # Saves a resolved transport in the thread-safe cache when caching is enabled.
+        # Runs the network probe outside the cache mutex and commits if generation is unchanged.
         #
-        # @param subject [String] Subject key.
-        # @param transport [Symbol] Resolved transport symbol.
+        # @param subject [String] Target subject.
+        # @param generation [Array<Integer>] Pre-probe generation snapshot.
+        # @param cond [ConditionVariable] Waiter condition variable for this subject.
         #
-        # @return [void]
-        def store_transport(subject, transport)
-          return if @resolution_ttl == false
-
-          expires_at = @resolution_ttl ? @clock.call + @resolution_ttl : nil
-          @mutex.synchronize { @cache[subject] = { transport:, expires_at: } }
-        end
-
-        # Reports whether a cache entry has passed its expiration timestamp.
-        #
-        # @param entry [Hash] Cached `{ transport:, expires_at: }` record.
-        #
-        # @return [Boolean] `true` when expired.
-        def expired?(entry)
-          entry[:expires_at] && @clock.call >= entry[:expires_at]
+        # @return [Symbol] Resolved transport.
+        def execute_probe(subject, generation, cond)
+          transport, reason = probe_subject(subject)
+          log_resolution(subject, transport, reason) if @cache.complete_claim(subject, generation, transport, cond)
+          transport
+        rescue StandardError
+          @cache.release_claim(subject, cond)
+          raise
         end
 
         # Queries JetStream for a stream capturing `subject` to select the transport.
