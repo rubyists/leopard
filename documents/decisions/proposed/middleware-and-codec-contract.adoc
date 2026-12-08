@@ -1,0 +1,76 @@
+= ADR: Middleware Prototype and Codec Contract
+:status: Proposed
+:date: 2026-12-08
+
+*Status*: Proposed +
+*Date*: 2026-12-08 +
+*Reference*: CRY-70 (blocks CRY-71, CRY-72)
+
+== Context
+
+Leopard supports Rack-style middleware on both server (`NatsApiServer.use`) and client (`Client#use`) stacks. Today every middleware (`IdempotencyMiddleware`, client tracing examples, and external gems such as `leopard-protobuf`) is a standalone duck-typed class that duplicates `Dry::Monads[:result]`, `@app`/`@options` initialization, and case-insensitive header lookups.
+
+More importantly, extracting built-in JSON serialization out of `MessageWrapper` and `Client::Wire` into `JsonMiddleware` (`CRY-71`) requires Leopard to distinguish *codec middlewares* (`JsonMiddleware`, `leopard-protobuf`, future MsgPack/CBOR/Avro gems) from *non-codec middlewares* (`IdempotencyMiddleware`, tracing, auth, observability). Without a shared role marker, Leopard cannot reliably decide whether to auto-attach the backwards-compatible default `JsonMiddleware` (and emit a deprecation warning) or step aside for an explicitly configured codec.
+
+== Decision
+
+Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middleware` and `Rubyists::Leopard::CodecMiddleware` — backed by a formal Rack-style middleware contract shared across server and client stacks, while keeping plain duck-typed middleware classes 100% supported.
+
+== Contract Specification
+
+=== 1. Registration and Initialization
+
+* Both `NatsApiServer.use` and `Client#use` accept `(klass, *args, **kwargs, &block)` and instantiate `klass.new(app, *args, **kwargs, &block)` in reverse registration order (first registered is outermost, matching Rack)
+* `Rubyists::Leopard::Middleware` includes `Dry::Monads[:result]`, stores `@app` and `@options` via `initialize(app, **options)`, and exposes `self.codec?` (defaulting to `false`)
+* Plain duck-typed classes implementing `initialize(app, ...)` and `#call(env)` remain valid without inheriting from `Middleware`
+
+=== 2. Invocation and Result Contract
+
+* `#call(env)` receives a `Rubyists::Leopard::MessageWrapper` on the server stack or a `Rubyists::Leopard::Client::Request` on the client stack
+* Every middleware must return a `Dry::Monads::Result` (`Success` or `Failure`)
+* On the server, terminal transport callbacks (`respond`, `ack_sync`, `nak`, `term`, durable KV reply write) execute strictly *after* the middleware stack unwinds, allowing outer middlewares to observe or transform handler outcomes and persist state before `ack_sync`
+* On the client, `Client::Dispatcher` runs at the core of the stack and returns `Success(Client::Response)` or `Failure(Client::ErrorResponse)`; client middlewares mutate outbound `request.payload` / `request.headers` before calling `@app.call(request)` and transform inbound replies via `response.with(...)` afterward
+
+=== 3. Shared Header and Payload Helpers
+
+* `Middleware` provides case-insensitive header lookup (`header(env, name)`) and mutation (`set_header(env, name, value)`) operating uniformly on `env.headers`
+* Server middlewares read raw wire bytes from `wrapper.raw.data`, assign decoded objects via `wrapper.data = value`, and return transformed outbound values inside `Success(...)`
+* Client middlewares write encoded wire bytes onto `request.payload` and return decoded objects via `Success(response.with(data: decoded))`
+* Binary `ASCII-8BIT` wire payloads are preserved end-to-end across Service API, JetStream durable KV replies, and `IdempotencyMiddleware`
+
+=== 4. Codec Role (`CodecMiddleware`)
+
+* `Rubyists::Leopard::CodecMiddleware < Rubyists::Leopard::Middleware` overrides `self.codec?` to return `true` (duck-typed classes may also opt in by defining `self.codec?` returning `true`)
+* A codec middleware owns wire decoding on inbound payloads, wire encoding on outbound `Success` payloads, and `Content-Type` / schema header management (e.g. `Leopard-Proto-Type`)
+* Multiple `CodecMiddleware` entries are allowed on the same stack (supporting mixed-codec services such as Protobuf domain endpoints alongside JSON health endpoints, or gradual JSON-to-Protobuf migrations): each codec handles only payloads matching its `Content-Type` or configured subject schema and passes non-matching frames through untouched unless configured `strict: true`
+* Malformed inbound wire frames should return a structured `Failure` (e.g. `Failure(code: '400', error: ...)`) rather than raising unhandled exceptions that trigger `term` / `500`
+* Non-codec middlewares (`IdempotencyMiddleware`, tracing, metrics, auth) inherit `Middleware` (or remain duck-typed) and leave `codec?` as `false`
+
+=== 5. Default Codec Resolution (`CRY-71`)
+
+* When a server or client stack includes at least one middleware with `codec? == true`, Leopard runs the stack as configured
+* When no codec middleware is registered, Leopard auto-attaches `JsonMiddleware` for backwards compatibility and emits a one-time deprecation warning prompting callers to declare `use Rubyists::Leopard::JsonMiddleware` before `1.0.0`:
+** *Server stack*: `JsonMiddleware` is *prepended* (outermost), so inbound JSON is decoded before user-registered middleware runs and outbound replies are JSON-encoded after user middleware unwinds
+** *Client stack*: `JsonMiddleware` is *appended* (innermost, immediately wrapping `Client::Dispatcher`), so user-registered client middleware sees logical `request.payload` before encoding and logical `response.data` after decoding
+** Relative ordering of all explicitly registered middleware is preserved unchanged
+
+=== 6. Stack Ordering
+
+Because wire bytes enter from the outside on the server and from the inside (`Client::Dispatcher`) on the client, codec placement is mirrored between the two stacks:
+
+* *Server stack* (outside -> inside): transport/envelope middlewares (request ID, tracing, metrics) -> `CodecMiddleware` -> payload-inspecting middlewares (e.g. `IdempotencyMiddleware` with `key: ->(msg) { msg.data.order_id }`) -> endpoint handler
+* *Client stack* (outside -> inside): envelope/observability middlewares -> payload-inspecting middlewares (operating on logical `request.payload` and decoded `response.data`) -> `CodecMiddleware` -> `Client::Dispatcher`
+
+== Consequences
+
+=== Positive
+
+* Establishes one clear, documented contract for built-in (`JsonMiddleware`, `IdempotencyMiddleware`) and external (`leopard-protobuf`, future codec) middleware gems
+* Enables deterministic codec detection for `CRY-71`'s deprecated default `JsonMiddleware` fallback without fragile class-name checks
+* Removes duplicated boilerplate (`Dry::Monads`, `@app` wiring, case-insensitive header helpers) across middleware implementations
+* Preserves zero lock-in for existing duck-typed Rack-style middlewares
+
+=== Trade-offs
+
+* External codec gems (`CRY-72`: `leopard-protobuf`) should inherit from `CodecMiddleware` (or define `self.codec?`) to suppress the default `JsonMiddleware` deprecation warning once `CRY-71` lands
+* Middleware execution order remains explicitly caller-defined rather than auto-sorted by phase, favoring Rack-style predictability over implicit reordering
