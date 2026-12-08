@@ -373,10 +373,9 @@ class ClientDurableReplyIntegrationTest < Minitest::Test
   end
 
   def call_then_fetch_from_second_client(names, bucket)
-    c1 = new_client
     msg_id = "f-#{names[:token]}"
-    c1.call(names[:subject], { val: 'persisted' }, msg_id:, reply: { bucket:, ttl: 60 })
-    new_client.fetch_reply(msg_id, bucket:, client_id: c1.client_id)
+    new_client.call(names[:subject], { val: 'persisted' }, msg_id:, reply: { bucket:, ttl: 60 })
+    new_client.fetch_reply(names[:subject], msg_id, bucket:)
   end
 
   def call_same_order_from_two_clients(subject, bucket)
@@ -414,6 +413,85 @@ class ClientDurableReplyIntegrationTest < Minitest::Test
       executions << msg.data['order_id']
       Dry::Monads::Success(charged: msg.data['amount'])
     end
+  end
+
+  def boot_js_worker(klass, names)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    wait_for_js_consumer(names)
+    @workers << worker
+  end
+end
+
+class ClientDurableReplyRecoveryIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_explicit_msg_id_short_circuits_from_kv_without_republishing
+    executions = Queue.new
+    names = build_names
+    bucket = register_bucket("cli_short_#{names[:token]}")
+    start_js_reply_worker(names) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(charged: msg.data['amount']) }
+    summary = run_short_circuit_calls(names, bucket, executions)
+
+    assert_equal [{ 'charged' => 55 }, { 'charged' => 55 }, 1, "pay-#{names[:token]}"], summary
+    assert_empty executions
+  end
+
+  def test_second_client_recovers_in_flight_reply_inside_duplicate_window
+    executions = Queue.new
+    names = build_names
+    bucket = register_bucket("cli_inflight_#{names[:token]}")
+    start_slow_js_reply_worker(names, executions)
+    summary = simulate_pod_death_and_retry(names, bucket, executions)
+
+    assert_equal [:timeout, { 'job' => 'export', 'done' => true }, 1, "job-#{names[:token]}"], summary
+    assert_empty executions
+  end
+
+  private
+
+  def register_bucket(name)
+    @buckets << name
+    name
+  end
+
+  def run_short_circuit_calls(names, bucket, executions)
+    msg_id = "pay-#{names[:token]}"
+    r1, r2 = Array.new(2) { new_client.call(names[:subject], { amount: 55 }, msg_id:, reply: { bucket:, ttl: 60 }) }
+    [r1.value!.data, r2.value!.data, stream_message_count(names), Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
+  end
+
+  def simulate_pod_death_and_retry(names, bucket, executions)
+    msg_id = "job-#{names[:token]}"
+    pod_a = new_client
+    first = pod_a.call(names[:subject], { job: 'export' }, msg_id:, timeout: 0.1, reply: { bucket:, ttl: 60 })
+    pod_a.close
+    second = new_client.call(names[:subject], { job: 'export' }, msg_id:, timeout: 3, reply: { bucket:, ttl: 60 })
+    [first.failure.code, second.value!.data, stream_message_count(names), Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
+  end
+
+  def stream_message_count(names) = @jetstream.stream_info(names[:stream]).state.messages
+
+  def start_slow_js_reply_worker(names, executions)
+    start_js_reply_worker(names) do |msg|
+      executions << msg.msg_id
+      sleep 0.35
+      Dry::Monads::Success(job: msg.data['job'], done: true)
+    end
+  end
+
+  def start_js_reply_worker(names, &)
+    create_stream(names)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.transport :jetstream, fetch_timeout: 0.25
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable], &)
+    boot_js_worker(klass, names)
   end
 
   def boot_js_worker(klass, names)

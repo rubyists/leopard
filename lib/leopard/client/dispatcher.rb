@@ -178,7 +178,7 @@ module Rubyists
 
           request.transport = :jetstream
           ack = Wire.pub_ack_success(request, Wire.build_pub_ack(body))
-          (spec = request.options&.[](:_reply)) && @reply_watcher ? @reply_watcher.with_reply(request, spec) { ack } : ack
+          (spec = request.options&.[](:_reply)) && @reply_watcher ? @reply_watcher.poll(request, spec) : ack
         end
 
         # Reports whether a Service API reply is a confirmed JetStream PubAck during an `:auto` cutover.

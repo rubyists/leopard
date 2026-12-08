@@ -29,7 +29,7 @@ module Rubyists
 
       # @!attribute [r] client_id
       #
-      #   @return [String] Unique identifier scoping this client's durable KV reply keys and watchers.
+      #   @return [String] Unique identifier scoping this client's core-NATS durable reply notification inbox.
       # @!attribute [r] logger
       #
       #   @return [Object] Logger used for transport resolution and connection lifecycle events.
@@ -70,7 +70,7 @@ module Rubyists
       # @option options [Array] :middleware ([]) Initial middleware stack.
       # @option options [TransportResolver, nil] :resolver Optional pre-built transport resolver.
       # @option options [ReplyWatcher, nil] :reply_watcher Optional shared durable KV reply watcher.
-      # @option options [String, nil] :client_id Optional stable client ID for durable KV reply keys.
+      # @option options [String, nil] :client_id Optional client ID for this client's core-NATS reply notification inbox.
       # @option options [String] :reply_bucket ('leopard_replies') Default NATS KV bucket for durable replies.
       # @option options [Numeric] :reply_ttl (300) Default NATS KV bucket TTL in seconds for durable replies.
       # @yield [self] Optional configuration block (e.g. calling `#use`).
@@ -126,12 +126,17 @@ module Rubyists
         run_middleware(build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, reply:, options:), mode)
       end
 
-      # Reads a durable JetStream reply directly from NATS KV without needing an active watcher.
+      # Reads a durable JetStream reply directly from NATS KV from any pod without needing a `client_id`.
       #
+      # @param subject [String, Symbol] Target subject (prefixed by {#prefix} when set).
       # @param msg_id [String] `Nats-Msg-Id` of the original call.
+      # @param bucket [String, nil] Reply KV bucket override.
+      # @param key [String, nil] Explicit KV key override.
       #
       # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
-      def fetch_reply(msg_id, **) = @reply_watcher.fetch(msg_id:, **)
+      def fetch_reply(subject, msg_id, bucket: nil, key: nil)
+        @reply_watcher.fetch(subject: @prefix ? "#{@prefix}.#{subject}" : subject.to_s, msg_id:, bucket:, key:)
+      end
 
       # Clears all cached `subject -> transport` mappings.
       #
@@ -195,11 +200,12 @@ module Rubyists
       #
       # @return [void]
       def setup_collaborators(options)
-        js = -> { @nc.jetstream }
-        @resolver = options[:resolver] || TransportResolver.new(jetstream: js, logger: @logger, resolution_ttl: options[:resolution_ttl])
+        @resolver = options[:resolver] || TransportResolver.new(
+          jetstream: -> { @nc.jetstream }, logger: @logger, resolution_ttl: options[:resolution_ttl],
+        )
         @owns_reply_watcher = options[:reply_watcher].nil?
         @reply_watcher = options[:reply_watcher] || ReplyWatcher.new(
-          jetstream: js, logger: @logger, client_id: options[:client_id],
+          client: @nc, client_id: options[:client_id],
           default_bucket: options.fetch(:reply_bucket, NatsJetstreamReplyStore::DEFAULT_BUCKET),
           default_ttl: options.fetch(:reply_ttl, NatsJetstreamReplyStore::DEFAULT_TTL)
         )
@@ -220,13 +226,11 @@ module Rubyists
       # @return [Request]
       def build_request(subject, payload, headers:, msg_id:, transport:, timeout:, reply:, options:) # rubocop:disable Metrics/ParameterLists
         merged = @headers.merge(headers.transform_keys(&:to_s))
+        explicit_id = !msg_id.nil? || merged.key?(MessageWrapper::MSG_ID_HEADER)
         effective_id = (msg_id || merged[MessageWrapper::MSG_ID_HEADER] || SecureRandom.uuid).to_s
         merged[MessageWrapper::MSG_ID_HEADER] = effective_id
         opts = options.dup
-        if reply
-          opts[:_reply] = @reply_watcher.build_spec(effective_id, reply)
-          ReplyCodec.apply_headers!(merged, opts[:_reply])
-        end
+        opts[:_reply] = @reply_watcher.attach_spec!(subject, effective_id, reply, merged, check_before_publish: explicit_id) if reply
         Request.new(subject:, payload:, headers: merged, transport:, msg_id: effective_id, timeout:, options: opts)
       end
 

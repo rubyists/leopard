@@ -5,34 +5,11 @@ require 'nats/client'
 require_relative '../../helper'
 require Rubyists::Leopard.libroot / 'leopard/client/reply_watcher'
 
-class FakeKeyWatcher
-  attr_reader :stopped
-
-  def initialize
-    @queue = Queue.new
-    @stopped = false
-  end
-
-  def push(entry)
-    @queue << entry
-  end
-
-  def updates(timeout: 0.1)
-    entry = @queue.pop(timeout:)
-    raise NATS::Timeout if entry.nil? && !@sentinel_sent
-
-    entry
-  end
-
-  def stop
-    @stopped = true
-  end
-end
-
 class ClientReplyWatcherTest < Minitest::Test
+  FakeSub = Struct.new(:subject, :callback, :unsubscribed) { def unsubscribe = (self.unsubscribed = true) }
+
   def setup
-    @watch_calls = []
-    @watchers_by_bucket = {}
+    @subscriptions = []
     @kv_entries = {}
     @logger = Object.new.tap { |log| log.define_singleton_method(:warn) { |*, **| nil } }
     @watcher = build_watcher
@@ -42,62 +19,102 @@ class ClientReplyWatcherTest < Minitest::Test
     @watcher.stop
   end
 
-  def test_opens_one_watcher_per_bucket_and_routes_waiters_by_bucket_and_key
-    q1 = @watcher.register(bucket: 'bucket_a', key: 'cli42.m1', ttl: 60)
-    q2 = @watcher.register(bucket: 'bucket_a', key: 'cli42.m2', ttl: 60)
-    q3 = @watcher.register(bucket: 'bucket_b', key: 'cli42.m1', ttl: 60)
-    emit_entries
+  def test_opens_single_core_nats_subscription_across_calls_and_buckets
+    ok_res = run_notified_call('orders.run', 'm1', { bucket: 'bucket_a' }, { status: 'ok', data: { from: 'a1' }, headers: {} })
+    err_res = run_notified_call('orders.run', 'm2', { bucket: 'bucket_b' }, { status: 'error', code: '422', description: 'bad' })
 
-    assert_equal [%w[bucket_a cli42.>], %w[bucket_b cli42.>]], @watch_calls
-    assert_equal [{ 'from' => 'a1' }, { 'from' => 'a2' }, { 'from' => 'b1' }], [
-      await_data('bucket_a', 'cli42.m1', q1),
-      await_data('bucket_a', 'cli42.m2', q2),
-      await_data('bucket_b', 'cli42.m1', q3),
-    ]
+    assert_equal ['_INBOX.leopard.cli42.*'], @subscriptions.map(&:subject)
+    assert_equal({ 'from' => 'a1' }, ok_res.value!.data)
+    assert_equal %w[422 bad], [err_res.failure.code, err_res.failure.description]
   end
 
-  def test_fetch_decodes_ok_error_and_not_found
-    @kv_entries[%w[default_rep cli42.ok1]] = fake_entry('cli42.ok1', { status: 'ok', data: { v: 1 }, headers: {} })
-    @kv_entries[%w[default_rep cli42.err1]] = fake_entry('cli42.err1', { status: 'error', code: '422', description: 'bad' })
+  def test_pre_publish_kv_short_circuit_bypasses_publish_when_explicit_reply_exists
+    @kv_entries[%w[default_rep orders.charge.ord-1]] = fake_entry('orders.charge.ord-1', { status: 'ok', data: { cached: true } })
+    published = false
+    req, spec = build_call('orders.charge', 'ord-1', true, check_before_publish: true)
 
-    ok = @watcher.fetch(msg_id: 'ok1')
-    err = @watcher.fetch(msg_id: 'err1')
-    missing = @watcher.fetch(msg_id: 'nope')
+    result = @watcher.with_reply(req, spec) { (published = true) && pub_ack_result(req) }
+
+    refute published
+    assert_empty @subscriptions
+    assert_equal({ 'cached' => true }, result.value!.data)
+  end
+
+  def test_duplicate_pub_ack_recovers_reply_via_kv_polling
+    req, spec = build_call('orders.charge', 'dup-1', true)
+    writer = Thread.new do
+      sleep 0.05
+      @kv_entries[%w[default_rep orders.charge.dup-1]] = fake_entry('orders.charge.dup-1', { status: 'ok', data: { recovered: 99 } })
+    end
+
+    result = @watcher.with_reply(req, spec) { pub_ack_result(req, duplicate: true) }
+    writer.join
+
+    assert_equal({ 'recovered' => 99 }, result.value!.data)
+  end
+
+  def test_fetch_decodes_ok_error_and_not_found_by_subject_and_msg_id
+    @kv_entries[%w[default_rep orders.run.ok1]] = fake_entry('orders.run.ok1', { status: 'ok', data: { v: 1 }, headers: {} })
+    @kv_entries[%w[default_rep orders.run.err1]] = fake_entry('orders.run.err1', { status: 'error', code: '422', description: 'bad' })
+
+    ok = @watcher.fetch(subject: 'orders.run', msg_id: 'ok1')
+    err = @watcher.fetch(subject: 'orders.run', msg_id: 'err1')
+    missing = @watcher.fetch(subject: 'orders.run', msg_id: 'nope')
 
     assert_equal [{ 'v' => 1 }, '422', :not_found], [ok.value!.data, err.failure.code, missing.failure.code]
   end
 
-  def test_validates_reply_spec_and_stops_all_watchers
-    assert_raises(Rubyists::Leopard::ConfigurationError) { @watcher.build_spec('m1', :invalid) }
-    assert_raises(Rubyists::Leopard::ConfigurationError) { @watcher.build_spec('m1', { bucket: 'bad.bucket' }) }
+  def test_validates_reply_spec_and_unsubscribes_on_stop
+    assert_raises(Rubyists::Leopard::ConfigurationError) { @watcher.build_spec('orders.run', 'm1', :invalid) }
+    assert_raises(Rubyists::Leopard::ConfigurationError) { @watcher.build_spec('orders.run', 'm1', { bucket: 'bad.bucket' }) }
 
-    @watcher.register(bucket: 'bucket_a', key: 'cli42.m1', ttl: 60)
+    run_notified_call('orders.run', 'm1', true, { status: 'ok', data: {} })
     @watcher.stop
 
-    assert @watchers_by_bucket['bucket_a'].stopped
+    assert @subscriptions.first.unsubscribed
   end
 
   private
 
   def build_watcher
     Rubyists::Leopard::Client::ReplyWatcher.new(
-      jetstream: build_fake_js, logger: @logger, client_id: 'cli42', default_bucket: 'default_rep', default_ttl: 60,
+      client: build_fake_client, logger: @logger, client_id: 'cli42', default_bucket: 'default_rep', default_ttl: 60,
     )
   end
 
-  def emit_entries
-    @watchers_by_bucket['bucket_a'].push(fake_entry('cli42.m1', { status: 'ok', data: { from: 'a1' }, headers: {} }))
-    @watchers_by_bucket['bucket_a'].push(fake_entry('cli42.m2', { status: 'ok', data: { from: 'a2' }, headers: {} }))
-    @watchers_by_bucket['bucket_b'].push(fake_entry('cli42.m1', { status: 'ok', data: { from: 'b1' }, headers: {} }))
+  def build_call(subject, msg_id, option, check_before_publish: false)
+    spec = @watcher.build_spec(subject, msg_id, option, check_before_publish:)
+    req = Rubyists::Leopard::Client::Request.new(subject:, msg_id:, headers: {}, transport: :jetstream, timeout: 1)
+    [req, spec]
   end
 
-  def await_data(bucket, key, queue)
-    req = Rubyists::Leopard::Client::Request.new(subject: 'orders.run', msg_id: key, transport: :jetstream, timeout: 1)
-    @watcher.await(req, { bucket:, key:, ttl: 60 }, queue).value!.data
+  def run_notified_call(subject, msg_id, option, envelope)
+    req, spec = build_call(subject, msg_id, option)
+    @watcher.with_reply(req, spec) do
+      notify_sub = req.headers[Rubyists::Leopard::NatsJetstreamReplyStore::NOTIFY_SUBJECT_HEADER]
+      @subscriptions.first.callback.call(Struct.new(:subject, :data).new(notify_sub, JSON.generate(envelope)))
+      pub_ack_result(req)
+    end
+  end
+
+  def pub_ack_result(request, duplicate: false)
+    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate:)
+    Rubyists::Leopard::Client::Wire.pub_ack_success(request, ack)
   end
 
   def fake_entry(key, hash)
     Struct.new(:key, :value).new(key, JSON.generate(hash))
+  end
+
+  def build_fake_client
+    subs = @subscriptions
+    js = build_fake_js
+    Object.new.tap do |nc|
+      nc.define_singleton_method(:jetstream) { js }
+      nc.define_singleton_method(:subscribe) do |subject, &blk|
+        FakeSub.new(subject, blk, false).tap { |sub| subs << sub }
+      end
+    end
   end
 
   def build_fake_js
@@ -106,11 +123,8 @@ class ClientReplyWatcherTest < Minitest::Test
   end
 
   def build_fake_kv(bucket)
-    watch_calls = @watch_calls
-    watchers = @watchers_by_bucket
     entries = @kv_entries
     Object.new.tap do |kv|
-      kv.define_singleton_method(:watch) { |pattern, **| (watch_calls << [bucket, pattern]) && (watchers[bucket] = FakeKeyWatcher.new) }
       kv.define_singleton_method(:get) { |key| entries[[bucket, key]] || raise(NATS::KeyValue::KeyNotFoundError) }
     end
   end

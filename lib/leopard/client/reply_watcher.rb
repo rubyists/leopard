@@ -8,221 +8,223 @@ require_relative 'wire'
 module Rubyists
   module Leopard
     class Client
-      # Manages lazy per-`(client, bucket)` NATS KeyValue watchers for opt-in durable JetStream replies.
+      # Coordinates opt-in durable JetStream KV replies with a single per-client core-NATS inbox
+      # subscription for live wake-ups, pre-publish KV short-circuiting, and duplicate/reconnect KV polling.
       class ReplyWatcher
-        # Polling slice in seconds for `KeyWatcher#updates` so shutdown joins promptly.
-        WATCH_POLL_TIMEOUT = 0.1
-
         # @!attribute [r] client_id
         #
-        #   @return [String] Unique client prefix used for scoped KV reply keys and watchers.
+        #   @return [String] Unique identifier scoping this client's core-NATS notification inbox.
         attr_reader :client_id
 
-        # Builds a durable KV reply watcher for a {Client}.
+        # Builds a durable reply coordinator for a {Client}.
         #
-        # @param jetstream [#call, Object] `NATS::JetStream` client or zero-arg proc returning one.
-        # @param logger [#warn, #error] Logger for watcher lifecycle errors.
+        # @param client [Object] Connected `NATS::Client` (used for both core-NATS notify inbox and JetStream KV).
+        # @param logger [#warn, #error, nil] Optional logger.
         # @param client_id [String, nil] Optional stable client ID (auto-generated when omitted).
-        # @param default_bucket [String] Default reply KV bucket name.
-        # @param default_ttl [Numeric] Default reply KV bucket TTL in seconds.
+        # @param default_bucket [String, nil] Default reply KV bucket name.
+        # @param default_ttl [Numeric, nil] Default reply KV bucket TTL in seconds.
         #
         # @return [void]
-        def initialize(jetstream:, logger:, client_id: nil, default_bucket: nil, default_ttl: nil)
-          @jetstream = jetstream
-          @logger = logger
+        def initialize(client:, logger: nil, client_id: nil, default_bucket: nil, default_ttl: nil)
+          _ = logger
+          @client = client
           @client_id = (client_id || "c#{SecureRandom.hex(8)}").to_s
           @default_bucket = (default_bucket || NatsJetstreamReplyStore::DEFAULT_BUCKET).to_s
           @default_ttl = (default_ttl || NatsJetstreamReplyStore::DEFAULT_TTL).to_f.ceil
-          @watchers = {}
+          @notify_prefix = "_INBOX.leopard.#{@client_id}"
           @waiters = {}
+          @subscription = nil
+          @seq = 0
           @mutex = Mutex.new
-          @running = true
         end
 
-        # Normalizes and validates a per-call `reply:` option against this watcher's defaults.
+        # Normalizes and validates a per-call `reply:` option against this coordinator's defaults.
         #
+        # @param subject [String] Fully resolved NATS subject.
         # @param msg_id [String] Call `Nats-Msg-Id`.
         # @param option [Boolean, Hash] Per-call `reply:` option.
+        # @param check_before_publish [Boolean] Whether to check KV before publishing.
         #
         # @return [Hash{Symbol => Object}]
-        def build_spec(msg_id, option)
-          ReplyCodec.build_spec(msg_id, option, client_id: @client_id, default_bucket: @default_bucket, default_ttl: @default_ttl)
+        def build_spec(subject, msg_id, option, check_before_publish: false)
+          ReplyCodec.build_spec(subject, msg_id, option, default_bucket: @default_bucket, default_ttl: @default_ttl, check_before_publish:)
         end
 
-        # Registers a waiter, yields the publish block, and awaits the KV reply if published via JetStream.
+        # Builds a reply spec and stamps durable reply headers onto `headers`.
+        #
+        # @param subject [String] Fully resolved NATS subject.
+        # @param msg_id [String] Call `Nats-Msg-Id`.
+        # @param option [Boolean, Hash] Per-call `reply:` option.
+        # @param headers [Hash{String => String}] Mutable outbound headers.
+        # @param check_before_publish [Boolean] Whether to check KV before publishing.
+        #
+        # @return [Hash{Symbol => Object}] Normalized reply spec.
+        def attach_spec!(subject, msg_id, option, headers, check_before_publish: false)
+          build_spec(subject, msg_id, option, check_before_publish:).tap { |spec| ReplyCodec.apply_headers!(headers, spec) }
+        end
+
+        # Short-circuits from KV when an explicit reply already exists, otherwise publishes with a
+        # per-call core-NATS notify subject and awaits the live wake-up or KV fallback.
         #
         # @param request [Request] Outbound client request.
-        # @param spec [Hash] Normalized `{ bucket:, key:, ttl: }` reply spec.
+        # @param spec [Hash] Normalized reply spec.
         # @yield Publishes the request and returns a `Dry::Monads::Result`.
         #
         # @return [Dry::Monads::Result]
         def with_reply(request, spec)
-          queue = register(bucket: spec[:bucket], key: spec[:key], ttl: spec[:ttl])
+          cached = pre_publish_reply(request, spec)
+          return cached if cached
+
+          notify_subject, queue = register_waiter(request)
           result = yield
-          return await(request, spec, queue) if result.success? && result.value!.transport == :jetstream
+          return result unless result.success? && result.value!.transport == :jetstream
 
-          unregister(bucket: spec[:bucket], key: spec[:key], queue:)
-          result
-        rescue StandardError
-          unregister(bucket: spec[:bucket], key: spec[:key], queue:) if queue
-          raise
+          await_reply(request, spec, queue, duplicate: result.value!.data[:duplicate] == true)
+        ensure
+          unregister(notify_subject, queue) if notify_subject
         end
 
-        # Registers a waiter queue for `[bucket, key]` and lazily starts the bucket's watcher if needed.
-        #
-        # @param bucket [String] Reply KV bucket name.
-        # @param key [String] Reply KV key.
-        # @param ttl [Integer] Bucket TTL in seconds when creating a missing bucket.
-        #
-        # @return [Queue] Queue receiving the `NATS::KeyValue::Entry` when written.
-        def register(bucket:, key:, ttl:)
-          ensure_watcher(bucket:, ttl:) if key.start_with?("#{@client_id}.")
-          Queue.new.tap { |q| @mutex.synchronize { @waiters[[bucket, key]] = q } }
-        end
-
-        # Removes a registered waiter queue for `[bucket, key]`.
-        #
-        # @param bucket [String] Reply KV bucket name.
-        # @param key [String] Reply KV key.
-        # @param queue [Queue] Waiter queue to remove if still registered.
-        #
-        # @return [void]
-        def unregister(bucket:, key:, queue:)
-          @mutex.synchronize { @waiters.delete([bucket, key]) if @waiters[[bucket, key]].equal?(queue) }
-        end
-
-        # Waits up to `request.timeout` for a durable KV reply on `[bucket, key]`.
+        # Polls KV directly for a reply (used on zero-gap cutovers or duplicate retries).
         #
         # @param request [Request] Outbound client request.
-        # @param spec [Hash] Normalized `{ bucket:, key:, ttl: }` reply spec.
-        # @param queue [Queue] Registered waiter queue.
+        # @param spec [Hash] Normalized reply spec.
         #
         # @return [Dry::Monads::Result]
-        def await(request, spec, queue)
-          entry = ReplyCodec.direct_get(jetstream_client, spec) || wait_for_entry(spec, queue, request.timeout)
-          return ReplyCodec.timeout_failure(request, spec) unless entry
-
-          ReplyCodec.decode_entry(entry, subject: request.subject, msg_id: request.msg_id)
+        def poll(request, spec)
+          entry = ReplyCodec.poll_for_entry(@client.jetstream, spec, request.timeout)
+          entry ? decode(entry.value, request, entry) : ReplyCodec.timeout_failure(request, spec)
         rescue NATS::Error => e
           Wire.transport_failure(request, e)
-        ensure
-          unregister(bucket: spec[:bucket], key: spec[:key], queue:)
         end
 
-        # Reads a durable reply directly from NATS KV without registering a watcher.
+        # Reads a durable reply directly from NATS KV from any pod without needing a `client_id`.
         #
+        # @param subject [String] Target NATS subject.
         # @param msg_id [String] Original `Nats-Msg-Id`.
         # @param bucket [String, nil] Reply KV bucket override.
         # @param key [String, nil] Explicit KV key override.
-        # @param client_id [String, nil] Client ID used to derive the default key when `key:` is omitted.
-        # @param subject [String, nil] Optional subject label for the returned {Response}.
         #
         # @return [Dry::Monads::Result]
-        def fetch(msg_id:, bucket: nil, key: nil, client_id: nil, subject: nil)
-          target_key = (key || ReplyCodec.reply_key_for(client_id || @client_id, msg_id)).to_s
-          entry = jetstream_client.key_value((bucket || @default_bucket).to_s).get(target_key)
-          ReplyCodec.decode_entry(entry, subject:, msg_id:)
+        def fetch(subject:, msg_id:, bucket: nil, key: nil)
+          target_key = (key || ReplyCodec.reply_key_for(subject, msg_id)).to_s
+          entry = @client.jetstream.key_value((bucket || @default_bucket).to_s).get(target_key)
+          ReplyCodec.decode_payload(entry.value, subject:, msg_id:, raw: entry)
         rescue NATS::KeyValue::BucketNotFoundError, NATS::KeyValue::KeyNotFoundError => e
           ReplyCodec.fetch_error(subject, msg_id, e, code: :not_found)
         rescue NATS::Error => e
           ReplyCodec.fetch_error(subject, msg_id, e, code: e.is_a?(NATS::Timeout) ? :timeout : :transport_error)
         end
 
-        # Stops all active per-bucket KV watchers and joins their reader threads.
+        # Unsubscribes the per-client core-NATS notification subscription and clears pending waiters.
         #
         # @return [void]
         def stop
-          active = @mutex.synchronize { (@running = false) || (@waiters.clear && @watchers.values.tap { @watchers.clear }) }
-          active.each { |entry| stop_watcher_entry(entry) }
+          sub = @mutex.synchronize do
+            @waiters.clear
+            @subscription.tap { @subscription = nil }
+          end
+          sub&.unsubscribe
+        rescue StandardError
+          nil
         end
 
         private
 
-        # Ensures one lazy `kv.watch("<client_id>.>")` subscription exists for `bucket`.
+        # Returns a decoded reply from KV before publishing if `check_before_publish` is enabled.
         #
-        # @param bucket [String] Reply KV bucket name.
-        # @param ttl [Integer] Bucket TTL in seconds when creating a missing bucket.
+        # @param request [Request] Outbound request.
+        # @param spec [Hash] Normalized reply spec.
         #
-        # @return [void]
-        def ensure_watcher(bucket:, ttl:)
-          return if @mutex.synchronize { !@running || @watchers.key?(bucket) }
+        # @return [Dry::Monads::Result, nil]
+        def pre_publish_reply(request, spec)
+          return nil unless spec[:check_before_publish]
 
-          kv = NatsJetstreamReplyStore.fetch_bucket(jetstream_client, bucket:, ttl:)
-          install_watcher(bucket, kv.watch("#{@client_id}.>", ignore_deletes: true))
+          entry = ReplyCodec.direct_get(@client.jetstream, spec)
+          entry ? decode(entry.value, request, entry) : nil
+        rescue NATS::Error
+          nil
         end
 
-        # Stores a newly opened bucket watcher or stops it if another thread raced ahead.
+        # Lazily subscribes to the client's core-NATS inbox, registers a waiter, and stamps the notify header.
         #
-        # @param bucket [String] Reply KV bucket name.
-        # @param watcher [NATS::KeyWatcher] Active NATS KV watcher.
+        # @param request [Request] Outbound request.
+        #
+        # @return [Array(String, Queue), Array(nil, nil)]
+        def register_waiter(request)
+          return [nil, nil] unless @client.respond_to?(:subscribe)
+
+          ensure_subscription
+          notify_subject, queue = allocate_waiter
+          request.headers[NatsJetstreamReplyStore::NOTIFY_SUBJECT_HEADER] = notify_subject
+          [notify_subject, queue]
+        end
+
+        # Creates the single per-client core-NATS subscription on `_INBOX.leopard.<client_id>.*`.
         #
         # @return [void]
-        def install_watcher(bucket, watcher)
-          installed = @mutex.synchronize do
-            next false if !@running || @watchers.key?(bucket)
+        def ensure_subscription
+          return if @mutex.synchronize { !@subscription.nil? }
 
-            @watchers[bucket] = { watcher:, thread: Thread.new { run_watch_loop(bucket, watcher) } }
+          sub = @client.subscribe("#{@notify_prefix}.*") { |msg| dispatch_notification(msg) }
+          duplicate = @mutex.synchronize { @subscription ? true : (@subscription = sub) && false }
+          sub.unsubscribe if duplicate
+        end
+
+        # Allocates a unique notify subject and waiter queue under the mutex.
+        #
+        # @return [Array(String, Queue)]
+        def allocate_waiter
+          @mutex.synchronize do
+            subject = "#{@notify_prefix}.#{@seq += 1}"
+            queue = Queue.new
+            @waiters[subject] = queue
+            [subject, queue]
           end
-          watcher.stop unless installed
         end
 
-        # Reads live KV updates for `bucket` and wakes any matching `[bucket, key]` waiter.
+        # Routes an inbound core-NATS notification message to its waiting call queue.
         #
-        # @param bucket [String] Watched KV bucket name.
-        # @param watcher [NATS::KeyWatcher] Active NATS KV watcher.
+        # @param msg [NATS::Msg] Inbound notification message.
         #
         # @return [void]
-        def run_watch_loop(bucket, watcher)
-          while @running
-            entry = next_watch_entry(watcher)
-            @mutex.synchronize { @waiters[[bucket, entry.key]] }&.push(entry) if entry
-          end
+        def dispatch_notification(msg) = @mutex.synchronize { @waiters[msg.subject] }&.push(msg)
+
+        # Awaits a reply via KV polling (`duplicate: true` or no subscription) or core-NATS inbox with KV fallback.
+        #
+        # @param request [Request] Outbound request.
+        # @param spec [Hash] Normalized reply spec.
+        # @param queue [Queue, nil] Core-NATS waiter queue.
+        # @param duplicate [Boolean] Whether JetStream deduplicated the publish.
+        #
+        # @return [Dry::Monads::Result]
+        def await_reply(request, spec, queue, duplicate:)
+          return poll(request, spec) if duplicate || queue.nil?
+
+          msg = queue.pop(timeout: request.timeout)
+          return decode(msg.data, request, msg) if msg
+
+          entry = ReplyCodec.direct_get(@client.jetstream, spec)
+          entry ? decode(entry.value, request, entry) : ReplyCodec.timeout_failure(request, spec)
+        rescue NATS::Error => e
+          Wire.transport_failure(request, e)
         end
 
-        # Polls one update from `watcher`, returning `nil` on timeout or sentinel.
+        # Decodes a JSON reply payload in the context of `request`.
         #
-        # @param watcher [NATS::KeyWatcher] Active NATS KV watcher.
+        # @param raw_json [String] JSON reply envelope.
+        # @param request [Request] Outbound request.
+        # @param raw [Object] Underlying NATS message or KV entry.
         #
-        # @return [NATS::KeyValue::Entry, nil]
-        def next_watch_entry(watcher)
-          watcher.updates(timeout: WATCH_POLL_TIMEOUT)
-        rescue NATS::Timeout
-          nil
-        rescue StandardError => e
-          @logger.warn('KV reply watcher error', error: e.message) if @running && @logger.respond_to?(:warn)
-          nil
-        end
+        # @return [Dry::Monads::Result]
+        def decode(raw_json, request, raw) = ReplyCodec.decode_payload(raw_json, subject: request.subject, msg_id: request.msg_id, raw:)
 
-        # Waits on `queue` until `timeout` expires, with a final `kv.get` fallback check.
+        # Removes a registered notify waiter if still active.
         #
-        # @param spec [Hash] Normalized `{ bucket:, key:, ttl: }` reply spec.
-        # @param queue [Queue] Waiter queue.
-        # @param timeout [Numeric] Max wait seconds.
-        #
-        # @return [NATS::KeyValue::Entry, nil]
-        def wait_for_entry(spec, queue, timeout)
-          return ReplyCodec.poll_for_entry(jetstream_client, spec, timeout) unless spec[:key].start_with?("#{@client_id}.")
-
-          queue.pop(timeout:) || ReplyCodec.direct_get(jetstream_client, spec)
-        end
-
-        # Stops a single watcher entry and joins its background thread.
-        #
-        # @param entry [Hash] `{ watcher:, thread: }` record.
+        # @param subject [String] Waiter subject key.
+        # @param queue [Queue] Waiter queue instance.
         #
         # @return [void]
-        def stop_watcher_entry(entry)
-          entry[:watcher].stop
-        rescue StandardError
-          nil
-        ensure
-          entry[:thread]&.join
-        end
-
-        # Returns the underlying `NATS::JetStream` client.
-        #
-        # @return [Object]
-        def jetstream_client = @jetstream.respond_to?(:call) ? @jetstream.call : @jetstream
+        def unregister(subject, queue) = @mutex.synchronize { @waiters.delete(subject) if @waiters[subject].equal?(queue) }
       end
     end
   end

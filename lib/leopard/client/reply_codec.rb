@@ -9,28 +9,29 @@ require_relative 'wire'
 module Rubyists
   module Leopard
     class Client
-      # Builds, validates, stamps, and decodes durable JetStream KV reply specs and envelopes.
+      # Builds, validates, stamps, and decodes deterministic durable JetStream KV reply specs and envelopes.
       module ReplyCodec
         module_function
 
-        # Normalizes and validates a per-call `reply:` option into `{ bucket:, key:, ttl: }`.
+        # Normalizes and validates a per-call `reply:` option into a reply spec hash.
         #
+        # @param subject [String] Fully resolved NATS subject.
         # @param msg_id [String] Call `Nats-Msg-Id`.
         # @param option [Boolean, Hash] Per-call `reply:` option (`true` or `{ bucket:, key:, ttl: }`).
-        # @param client_id [String] Owning client identifier.
         # @param default_bucket [String] Fallback KV bucket name.
         # @param default_ttl [Integer] Fallback bucket TTL in seconds.
+        # @param check_before_publish [Boolean] Whether to check KV before publishing to bypass duplicate publishes.
         #
-        # @return [Hash{Symbol => Object}] Normalized `{ bucket:, key:, ttl: }` hash.
+        # @return [Hash{Symbol => Object}] Normalized `{ bucket:, key:, ttl:, check_before_publish: }` hash.
         # @raise [ConfigurationError] If the option, bucket, or key is invalid.
-        def build_spec(msg_id, option, client_id:, default_bucket:, default_ttl:)
+        def build_spec(subject, msg_id, option, default_bucket:, default_ttl:, check_before_publish: false) # rubocop:disable Metrics/ParameterLists
           opts = option == true ? {} : option
           raise ConfigurationError, "Invalid reply option: #{option.inspect}" unless opts.is_a?(Hash)
 
           bucket = (opts[:bucket] || default_bucket).to_s
-          key = (opts[:key] || reply_key_for(client_id, msg_id)).to_s
+          key = (opts[:key] || reply_key_for(subject, msg_id)).to_s
           validate_target!(bucket, key)
-          { bucket:, key:, ttl: resolve_ttl(opts[:ttl], default_ttl) }
+          { bucket:, key:, ttl: resolve_ttl(opts[:ttl], default_ttl), check_before_publish: check_before_publish || !opts[:key].nil? }
         end
 
         # Stamps durable KV reply headers onto a request header hash.
@@ -46,34 +47,43 @@ module Rubyists
           headers
         end
 
-        # Builds a NATS-KV-safe default durable reply key scoped to `client_id` and `msg_id`.
+        # Builds a deterministic, NATS-KV-safe reply key scoped by `subject` and `msg_id`.
         #
-        # @param client_id [String] Unique client instance identifier.
+        # @param subject [String] Fully resolved NATS subject.
         # @param msg_id [String] `Nats-Msg-Id` for the call.
         #
         # @return [String]
-        def reply_key_for(client_id, msg_id)
-          raw = msg_id.to_s
-          leaf = NatsJetstreamReplyStore.valid_target?('b', raw) ? raw : Digest::SHA256.hexdigest(raw)
-          "#{client_id}.#{leaf}"
+        def reply_key_for(subject, msg_id)
+          "#{safe_segment(subject)}.#{safe_segment(msg_id)}"
         end
 
-        # Decodes a JSON durable reply KV entry into `Success(Response)` or `Failure(ErrorResponse)`.
+        # Returns `value` directly when valid as a NATS KV key segment, or its SHA-256 hex digest otherwise.
         #
-        # @param entry [Object] `NATS::KeyValue::Entry` (or object responding to `#value`).
+        # @param value [#to_s] Candidate segment.
+        #
+        # @return [String]
+        def safe_segment(value)
+          raw = value.to_s
+          NatsJetstreamReplyStore.valid_target?('b', raw) ? raw : Digest::SHA256.hexdigest(raw)
+        end
+
+        # Decodes a JSON durable reply payload (from core NATS or KV) into `Success(Response)` or `Failure(ErrorResponse)`.
+        #
+        # @param raw_json [String] JSON-encoded reply envelope.
         # @param subject [String, nil] Target subject associated with the call.
         # @param msg_id [String, nil] Message ID associated with the call.
+        # @param raw [Object] Underlying `NATS::Msg` or `NATS::KeyValue::Entry`.
         #
         # @return [Dry::Monads::Result]
-        def decode_entry(entry, subject:, msg_id:)
-          envelope = JSON.parse(entry.value)
+        def decode_payload(raw_json, subject:, msg_id:, raw:)
+          envelope = JSON.parse(raw_json)
           request = Request.new(subject:, msg_id:, transport: :jetstream)
           headers = envelope['headers'].is_a?(Hash) ? envelope['headers'] : {}
-          return Wire.success_response(request, data: envelope['data'], headers:, raw: entry) if envelope['status'] == 'ok'
+          return Wire.success_response(request, data: envelope['data'], headers:, raw:) if envelope['status'] == 'ok'
 
           Wire.failure_response(
             request, code: envelope['code'] || '500', description: envelope['description'] || 'Handler error',
-            data: envelope['data'], headers:, raw: entry
+            data: envelope['data'], headers:, raw:
           )
         end
 
@@ -111,22 +121,22 @@ module Rubyists
           raise ConfigurationError, "Invalid durable reply target: #{bucket}/#{key}"
         end
 
-        # Reads a single KV key directly from `jetstream`, returning `nil` when absent.
+        # Reads a single KV key directly without auto-creating missing buckets, returning `nil` when absent.
         #
         # @param jetstream [Object] Connected `NATS::JetStream` client.
-        # @param spec [Hash] Normalized `{ bucket:, key:, ttl: }` reply spec.
+        # @param spec [Hash] Normalized `{ bucket:, key: }` reply spec.
         #
         # @return [NATS::KeyValue::Entry, nil]
         def direct_get(jetstream, spec)
-          NatsJetstreamReplyStore.fetch_bucket(jetstream, bucket: spec[:bucket], ttl: spec[:ttl]).get(spec[:key])
+          jetstream.key_value(spec[:bucket]).get(spec[:key])
         rescue NATS::KeyValue::BucketNotFoundError, NATS::KeyValue::KeyNotFoundError
           nil
         end
 
-        # Polls `direct_get` until an entry arrives or `timeout` elapses (for custom non-prefixed keys).
+        # Polls `direct_get` until an entry arrives or `timeout` elapses (used for duplicate/reconnect recovery).
         #
         # @param jetstream [Object] Connected `NATS::JetStream` client.
-        # @param spec [Hash] Normalized `{ bucket:, key:, ttl: }` reply spec.
+        # @param spec [Hash] Normalized `{ bucket:, key: }` reply spec.
         # @param timeout [Numeric] Max wait seconds.
         #
         # @return [NATS::KeyValue::Entry, nil]
