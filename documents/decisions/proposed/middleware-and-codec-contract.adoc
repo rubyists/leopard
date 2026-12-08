@@ -42,18 +42,24 @@ Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middl
 
 * `Rubyists::Leopard::CodecMiddleware < Rubyists::Leopard::Middleware` overrides `self.codec?` to return `true` (duck-typed classes may also opt in by defining `self.codec?` returning `true`)
 * A codec middleware owns wire decoding on inbound payloads, wire encoding on outbound `Success` payloads, and `Content-Type` / schema header management (e.g. `Leopard-Proto-Type`)
+* Multiple `CodecMiddleware` entries are allowed on the same stack (supporting mixed-codec services such as Protobuf domain endpoints alongside JSON health endpoints, or gradual JSON-to-Protobuf migrations): each codec handles only payloads matching its `Content-Type` or configured subject schema and passes non-matching frames through untouched unless configured `strict: true`
 * Malformed inbound wire frames should return a structured `Failure` (e.g. `Failure(code: '400', error: ...)`) rather than raising unhandled exceptions that trigger `term` / `500`
 * Non-codec middlewares (`IdempotencyMiddleware`, tracing, metrics, auth) inherit `Middleware` (or remain duck-typed) and leave `codec?` as `false`
 
 === 5. Default Codec Resolution (`CRY-71`)
 
 * When a server or client stack includes at least one middleware with `codec? == true`, Leopard runs the stack as configured
-* When no codec middleware is registered, Leopard auto-attaches `JsonMiddleware` for backwards compatibility and emits a one-time deprecation warning prompting callers to declare `use Rubyists::Leopard::JsonMiddleware` before `1.0.0`
+* When no codec middleware is registered, Leopard auto-attaches `JsonMiddleware` for backwards compatibility and emits a one-time deprecation warning prompting callers to declare `use Rubyists::Leopard::JsonMiddleware` before `1.0.0`:
+** *Server stack*: `JsonMiddleware` is *prepended* (outermost), so inbound JSON is decoded before user-registered middleware runs and outbound replies are JSON-encoded after user middleware unwinds
+** *Client stack*: `JsonMiddleware` is *appended* (innermost, immediately wrapping `Client::Dispatcher`), so user-registered client middleware sees logical `request.payload` before encoding and logical `response.data` after decoding
+** Relative ordering of all explicitly registered middleware is preserved unchanged
 
 === 6. Stack Ordering
 
-* Place envelope/observability middlewares (request ID, tracing, metrics, error mapping) outermost
-* Place `CodecMiddleware` outside middlewares that inspect decoded payload fields (for example `IdempotencyMiddleware` with `key: ->(msg) { msg.data.order_id }`) and inside pure transport/observability middlewares
+Because wire bytes enter from the outside on the server and from the inside (`Client::Dispatcher`) on the client, codec placement is mirrored between the two stacks:
+
+* *Server stack* (outside -> inside): transport/envelope middlewares (request ID, tracing, metrics) -> `CodecMiddleware` -> payload-inspecting middlewares (e.g. `IdempotencyMiddleware` with `key: ->(msg) { msg.data.order_id }`) -> endpoint handler
+* *Client stack* (outside -> inside): envelope/observability middlewares -> payload-inspecting middlewares (operating on logical `request.payload` and decoded `response.data`) -> `CodecMiddleware` -> `Client::Dispatcher`
 
 == Consequences
 
