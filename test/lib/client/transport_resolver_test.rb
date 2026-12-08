@@ -32,13 +32,15 @@ class ClientTransportResolverTest < Minitest::Test
     assert_equal 'no JetStream stream captures subject', @logs.first.last[:reason]
   end
 
-  def test_resolves_service_api_when_jetstream_unavailable
+  def test_raises_and_leaves_subject_uncached_when_jetstream_unavailable
+    outcomes = [NATS::JetStream::Error::ServiceUnavailable.new, NATS::IO::NoRespondersError.new('no responders'), 'ORDERS']
     js = Object.new
-    js.define_singleton_method(:find_stream_name_by_subject) { |_| raise NATS::JetStream::Error::ServiceUnavailable }
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (nxt = outcomes.shift).is_a?(Exception) ? raise(nxt) : nxt }
     resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
 
-    assert_equal :service_api, resolver.resolve('echo')
-    assert_equal 'JetStream unavailable', @logs.first.last[:reason]
+    assert_raises(NATS::JetStream::Error::ServiceUnavailable) { resolver.resolve('orders.created') }
+    assert_raises(NATS::IO::NoRespondersError) { resolver.resolve('orders.created') }
+    assert_equal :jetstream, resolver.resolve('orders.created')
   end
 
   def test_invalidate_and_ttl_expiry_trigger_reprobe

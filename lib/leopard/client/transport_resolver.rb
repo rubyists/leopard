@@ -132,6 +132,9 @@ module Rubyists
 
         # Queries JetStream for a stream capturing `subject` to select the transport.
         #
+        # Only `NotFound` (live JetStream confirming no stream captures the subject) resolves to `:service_api`;
+        # broker/JetStream outages (`ServiceUnavailable`, `NoRespondersError`) propagate so the subject stays uncached.
+        #
         # @param subject [String] Fully resolved NATS subject.
         #
         # @return [Array(Symbol, String)] Selected transport and human-readable reason.
@@ -140,8 +143,6 @@ module Rubyists
           [:jetstream, "captured by stream #{stream}"]
         rescue NATS::JetStream::Error::NotFound
           [:service_api, 'no JetStream stream captures subject']
-        rescue NATS::JetStream::Error::ServiceUnavailable, NATS::IO::NoRespondersError
-          [:service_api, 'JetStream unavailable']
         end
 
         # Logs the first-time resolved transport and why it was chosen.

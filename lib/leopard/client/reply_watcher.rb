@@ -132,6 +132,8 @@ module Rubyists
 
         # Returns a decoded reply from KV before publishing if `check_before_publish` is enabled.
         #
+        # Lets transient `NATS::Error` failures propagate so the caller never republishes blindly.
+        #
         # @param request [Request] Outbound request.
         # @param spec [Hash] Normalized reply spec.
         #
@@ -141,8 +143,6 @@ module Rubyists
 
           entry = ReplyCodec.direct_get(@client.jetstream, spec)
           entry ? decode(entry.value, request, entry) : nil
-        rescue NATS::Error
-          nil
         end
 
         # Lazily subscribes to the client's core-NATS inbox, registers a waiter, and stamps the notify header.

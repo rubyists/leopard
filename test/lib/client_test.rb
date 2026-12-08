@@ -168,6 +168,19 @@ class LeopardClientResilienceTest < Minitest::Test
     assert_equal [:timeout, 4], [result.failure.code, probes]
   end
 
+  def test_pre_publish_kv_failure_returns_failure_and_never_publishes
+    published = false
+    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::Timeout, 'kv timeout' } }
+    js = Object.new
+    js.define_singleton_method(:key_value) { |_| kv }
+    js.define_singleton_method(:publish) { |*, **| (published = true) && raise('must not publish') }
+    client = Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :jetstream, logger: @logger)
+
+    result = client.call('orders.charge', { amount: 10 }, msg_id: 'ord-1', reply: true)
+
+    assert_equal [false, :timeout], [published, result.failure.code]
+  end
+
   def test_migration_fallback_runs_middleware_once_without_double_encoding
     sent_payloads = []
     client = build_migrating_client(sent_payloads) do |cfg|

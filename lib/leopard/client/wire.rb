@@ -203,6 +203,26 @@ module Rubyists
           failure_response(request, code:, description: error.message, raw: error)
         end
 
+        # Maps non-retryable NATS dispatch exceptions to a terminal `Failure(ErrorResponse)`, or returns `nil` if retryable.
+        #
+        # `NoRespondersError` is only terminal after transport resolution (`request.transport != :auto`); during `:auto`
+        # JetStream probing it indicates JetStream unavailability and stays retryable.
+        #
+        # @param request [Request] Outbound request.
+        # @param error [NATS::Error] Rescued NATS exception.
+        #
+        # @return [Dry::Monads::Failure, nil]
+        def terminal_dispatch_failure(request, error)
+          case error
+          when NATS::IO::NoRespondersError
+            failure_response(request, code: :no_responders, description: error.message, raw: error) unless request.transport == :auto
+          when NATS::JetStream::Error::NoStreamResponse
+            failure_response(request, code: :no_stream_response, description: error.message, raw: error)
+          when NATS::JetStream::Error::APIError
+            jetstream_api_failure(request, error) if error.code.to_i < 500
+          end
+        end
+
         # Wraps a non-retryable JetStream `APIError` in `Dry::Monads::Failure(ErrorResponse)`.
         #
         # @param request [Request] Outbound request.

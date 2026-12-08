@@ -47,14 +47,17 @@ module Rubyists
           headers
         end
 
-        # Builds a deterministic, NATS-KV-safe reply key scoped by `subject` and `msg_id`.
+        # Builds a deterministic, collision-free NATS-KV-safe reply key scoped by `subject` and `msg_id`.
+        #
+        # Ensures the `msg_id` segment never contains `.`, so splitting at the final `.` uniquely separates
+        # `subject` and `msg_id` (preventing `("a.b", "c")` vs `("a", "b.c")` collisions).
         #
         # @param subject [String] Fully resolved NATS subject.
         # @param msg_id [String] `Nats-Msg-Id` for the call.
         #
         # @return [String]
         def reply_key_for(subject, msg_id)
-          "#{safe_segment(subject)}.#{safe_segment(msg_id)}"
+          "#{safe_segment(subject)}.#{safe_msg_id_segment(msg_id)}"
         end
 
         # Returns `value` directly when valid as a NATS KV key segment, or its SHA-256 hex digest otherwise.
@@ -65,6 +68,18 @@ module Rubyists
         def safe_segment(value)
           raw = value.to_s
           NatsJetstreamReplyStore.valid_target?('b', raw) ? raw : Digest::SHA256.hexdigest(raw)
+        end
+
+        # Returns `msg_id` directly when it is a single dot-free KV token, or an `h_`-prefixed SHA-256 digest otherwise.
+        #
+        # @param value [#to_s] Candidate `msg_id`.
+        #
+        # @return [String]
+        def safe_msg_id_segment(value)
+          raw = value.to_s
+          return raw if !raw.include?('.') && !raw.start_with?('h_') && NatsJetstreamReplyStore.valid_target?('b', raw)
+
+          "h_#{Digest::SHA256.hexdigest(raw)}"
         end
 
         # Decodes a JSON durable reply payload (from core NATS or KV) into `Success(Response)` or `Failure(ErrorResponse)`.

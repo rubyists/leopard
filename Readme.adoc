@@ -244,8 +244,8 @@ end
 
 * **Subject-derived transport (`transport: :auto` default):** probes JetStream once on the first
   `#call` for a subject, logs the selected transport and reason, and caches the mapping so
-  subsequent calls do zero stream checks (with self-healing re-resolution if a subject migrates
-  between Service API and JetStream, plus explicit `transport: :service_api | :jetstream` override)
+  subsequent calls do zero stream checks (fails closed during JetStream outages rather than
+  misrouting; pass `transport: :service_api` explicitly on non-JetStream brokers)
 * **Uniform `Success(Client::Response)` / `Failure(Client::ErrorResponse)` results:** parses JSON
   replies, decodes Service API error headers, and wraps JetStream `PubAck` metadata
 * **Exactly-once publish safety:** attaches `Nats-Msg-Id` (caller-provided `msg_id:` or generated

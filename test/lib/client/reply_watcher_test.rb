@@ -5,19 +5,75 @@ require 'nats/client'
 require_relative '../../helper'
 require Rubyists::Leopard.libroot / 'leopard/client/reply_watcher'
 
-class ClientReplyWatcherTest < Minitest::Test
+module ReplyWatcherTestHelpers
   FakeSub = Struct.new(:subject, :callback, :unsubscribed) { def unsubscribe = (self.unsubscribed = true) }
 
-  def setup
+  private
+
+  def setup_reply_watcher
     @subscriptions = []
     @kv_entries = {}
+    @kv_error = nil
     @logger = Object.new.tap { |log| log.define_singleton_method(:warn) { |*, **| nil } }
-    @watcher = build_watcher
+    @watcher = Rubyists::Leopard::Client::ReplyWatcher.new(
+      client: build_fake_client, logger: @logger, client_id: 'cli42', default_bucket: 'default_rep', default_ttl: 60,
+    )
   end
 
-  def teardown
-    @watcher.stop
+  def build_call(subject, msg_id, option, check_before_publish: false)
+    spec = @watcher.build_spec(subject, msg_id, option, check_before_publish:)
+    req = Rubyists::Leopard::Client::Request.new(subject:, msg_id:, headers: {}, transport: :jetstream, timeout: 1)
+    [req, spec]
   end
+
+  def run_notified_call(subject, msg_id, option, envelope)
+    req, spec = build_call(subject, msg_id, option)
+    @watcher.with_reply(req, spec) do
+      notify_sub = req.headers[Rubyists::Leopard::NatsJetstreamReplyStore::NOTIFY_SUBJECT_HEADER]
+      @subscriptions.first.callback.call(Struct.new(:subject, :data).new(notify_sub, JSON.generate(envelope)))
+      pub_ack_result(req)
+    end
+  end
+
+  def pub_ack_result(request, duplicate: false)
+    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate:)
+    Rubyists::Leopard::Client::Wire.pub_ack_success(request, ack)
+  end
+
+  def fake_entry(key, hash) = Struct.new(:key, :value).new(key, JSON.generate(hash))
+
+  def build_fake_client
+    subs = @subscriptions
+    js = build_fake_js
+    Object.new.tap do |nc|
+      nc.define_singleton_method(:jetstream) { js }
+      nc.define_singleton_method(:subscribe) { |subject, &blk| FakeSub.new(subject, blk, false).tap { |sub| subs << sub } }
+    end
+  end
+
+  def build_fake_js
+    kv_maker = method(:build_fake_kv)
+    Object.new.tap { |js| js.define_singleton_method(:key_value) { |bucket| kv_maker.call(bucket) } }
+  end
+
+  def build_fake_kv(bucket)
+    entries = @kv_entries
+    err_reader = -> { @kv_error }
+    Object.new.tap do |kv|
+      kv.define_singleton_method(:get) do |key|
+        raise err_reader.call if err_reader.call
+
+        entries[[bucket, key]] || raise(NATS::KeyValue::KeyNotFoundError)
+      end
+    end
+  end
+end
+
+class ClientReplyWatcherTest < Minitest::Test
+  include ReplyWatcherTestHelpers
+
+  def setup = setup_reply_watcher
+  def teardown = @watcher.stop
 
   def test_opens_single_core_nats_subscription_across_calls_and_buckets
     ok_res = run_notified_call('orders.run', 'm1', { bucket: 'bucket_a' }, { status: 'ok', data: { from: 'a1' }, headers: {} })
@@ -38,6 +94,15 @@ class ClientReplyWatcherTest < Minitest::Test
     refute published
     assert_empty @subscriptions
     assert_equal({ 'cached' => true }, result.value!.data)
+  end
+
+  def test_pre_publish_kv_lookup_error_propagates_without_publishing
+    @kv_error = NATS::Timeout.new('kv timeout')
+    published = false
+    req, spec = build_call('orders.charge', 'ord-err', true, check_before_publish: true)
+
+    assert_raises(NATS::Timeout) { @watcher.with_reply(req, spec) { (published = true) && pub_ack_result(req) } }
+    refute published
   end
 
   def test_duplicate_pub_ack_recovers_reply_via_kv_polling
@@ -73,59 +138,15 @@ class ClientReplyWatcherTest < Minitest::Test
 
     assert @subscriptions.first.unsubscribed
   end
+end
 
-  private
+class ClientReplyCodecTest < Minitest::Test
+  def test_reply_key_avoids_dot_collisions_between_subject_and_msg_id
+    k1 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for('a.b', 'c')
+    k2 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for('a', 'b.c')
+    k3 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for('a', k2.delete_prefix('a.'))
 
-  def build_watcher
-    Rubyists::Leopard::Client::ReplyWatcher.new(
-      client: build_fake_client, logger: @logger, client_id: 'cli42', default_bucket: 'default_rep', default_ttl: 60,
-    )
-  end
-
-  def build_call(subject, msg_id, option, check_before_publish: false)
-    spec = @watcher.build_spec(subject, msg_id, option, check_before_publish:)
-    req = Rubyists::Leopard::Client::Request.new(subject:, msg_id:, headers: {}, transport: :jetstream, timeout: 1)
-    [req, spec]
-  end
-
-  def run_notified_call(subject, msg_id, option, envelope)
-    req, spec = build_call(subject, msg_id, option)
-    @watcher.with_reply(req, spec) do
-      notify_sub = req.headers[Rubyists::Leopard::NatsJetstreamReplyStore::NOTIFY_SUBJECT_HEADER]
-      @subscriptions.first.callback.call(Struct.new(:subject, :data).new(notify_sub, JSON.generate(envelope)))
-      pub_ack_result(req)
-    end
-  end
-
-  def pub_ack_result(request, duplicate: false)
-    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate:)
-    Rubyists::Leopard::Client::Wire.pub_ack_success(request, ack)
-  end
-
-  def fake_entry(key, hash)
-    Struct.new(:key, :value).new(key, JSON.generate(hash))
-  end
-
-  def build_fake_client
-    subs = @subscriptions
-    js = build_fake_js
-    Object.new.tap do |nc|
-      nc.define_singleton_method(:jetstream) { js }
-      nc.define_singleton_method(:subscribe) do |subject, &blk|
-        FakeSub.new(subject, blk, false).tap { |sub| subs << sub }
-      end
-    end
-  end
-
-  def build_fake_js
-    kv_maker = method(:build_fake_kv)
-    Object.new.tap { |js| js.define_singleton_method(:key_value) { |bucket| kv_maker.call(bucket) } }
-  end
-
-  def build_fake_kv(bucket)
-    entries = @kv_entries
-    Object.new.tap do |kv|
-      kv.define_singleton_method(:get) { |key| entries[[bucket, key]] || raise(NATS::KeyValue::KeyNotFoundError) }
-    end
+    assert_equal 3, [k1, k2, k3].uniq.size
+    assert_equal 'a.b.c', k1
   end
 end

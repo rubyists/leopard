@@ -42,12 +42,19 @@ module Rubyists
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def call(request)
           result = dispatch_attempt(request, 0)
-          return result unless @mode == :auto && @resolver && result.failure? && MIGRATION_ERROR_CODES.include?(result.failure.code)
+          return result unless @mode == :auto && @resolver && request.transport != :auto && migration_code?(result)
 
           fallback_after_migration(request, result)
         end
 
         private
+
+        # Reports whether `result` is a `Failure` whose error code triggers transport migration re-probing.
+        #
+        # @param result [Dry::Monads::Result] Attempt result.
+        #
+        # @return [Boolean]
+        def migration_code?(result) = result.failure? && MIGRATION_ERROR_CODES.include?(result.failure.code)
 
         # Executes an attempt, retrying transient timeouts and IO errors with the same `Nats-Msg-Id`.
         #
@@ -66,21 +73,14 @@ module Rubyists
         #
         # @param request [Request] Outbound request.
         # @param error [NATS::Error] Rescued NATS exception.
-        # @param attempt [Integer] Zero-based attempt number.
+        # @param try [Integer] Zero-based attempt number.
         #
         # @return [Dry::Monads::Result]
-        def handle_dispatch_error(request, error, attempt)
-          case error
-          when NATS::Timeout then retry_or_fail(request, :timeout, error, attempt + 1)
-          when NATS::IO::NoRespondersError then Wire.failure_response(request, code: :no_responders, description: error.message, raw: error)
-          when NATS::JetStream::Error::NoStreamResponse
-            Wire.failure_response(request, code: :no_stream_response, description: error.message, raw: error)
-          when NATS::JetStream::Error::APIError
-            return Wire.jetstream_api_failure(request, error) if error.code.to_i < 500
+        def handle_dispatch_error(request, error, try)
+          terminal = Wire.terminal_dispatch_failure(request, error)
+          return terminal if terminal
 
-            retry_or_fail(request, :transport_error, error, attempt + 1)
-          else retry_or_fail(request, :transport_error, error, attempt + 1)
-          end
+          retry_or_fail(request, error.is_a?(NATS::Timeout) ? :timeout : :transport_error, error, try + 1)
         end
 
         # Publishes to JetStream, translating expectation options to headers and handling zero-gap cutovers in `:auto` mode.
