@@ -121,12 +121,14 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
 
   it 'exposes durable JetStream reply headers' do
     reply_msg = FakeMsg.new('{"foo":1}', {
-      'Leopard-Reply-Key' => 'cli1.req-1',
+      'Leopard-Reply-Key' => 'orders.charge.req-1',
       'Leopard-Reply-Bucket' => 'custom_replies',
       'Leopard-Reply-TTL' => '120',
+      'Leopard-Notify-Subject' => '_INBOX.leopard.c1.t1',
     })
     wrapped = Rubyists::Leopard::MessageWrapper.new(reply_msg)
 
-    assert_equal %w[cli1.req-1 custom_replies 120], [wrapped.reply_key, wrapped.reply_bucket, wrapped.reply_ttl]
+    assert_equal %w[orders.charge.req-1 custom_replies 120 _INBOX.leopard.c1.t1],
+      [wrapped.reply_key, wrapped.reply_bucket, wrapped.reply_ttl, wrapped.notify_subject]
   end
 end

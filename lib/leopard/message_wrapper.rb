@@ -18,6 +18,9 @@ module Rubyists
       # Header name hinting the TTL in seconds when creating a missing reply KV bucket.
       REPLY_TTL_HEADER = 'Leopard-Reply-TTL'
 
+      # Header name carrying the caller's per-client core-NATS wake-up subject.
+      NOTIFY_SUBJECT_HEADER = 'Leopard-Notify-Subject'
+
       # @!attribute [r] raw
       #
       # @return [NATS::Message] The original NATS message.
@@ -65,6 +68,13 @@ module Rubyists
       # @return [String, nil]
       def reply_ttl
         headers[REPLY_TTL_HEADER]
+      end
+
+      # Returns the caller's core-NATS notification subject (`Leopard-Notify-Subject` header), when present.
+      #
+      # @return [String, nil]
+      def notify_subject
+        headers[NOTIFY_SUBJECT_HEADER]
       end
 
       # Returns JetStream delivery metadata for JetStream messages, or `nil` for non-JetStream messages.

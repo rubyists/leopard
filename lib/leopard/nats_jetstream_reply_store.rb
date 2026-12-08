@@ -19,6 +19,9 @@ module Rubyists
       # Wire header suggesting a TTL in seconds when auto-creating a missing reply KV bucket.
       REPLY_TTL_HEADER = 'Leopard-Reply-TTL'
 
+      # Wire header carrying the caller's core-NATS notification subject for live wake-ups.
+      NOTIFY_SUBJECT_HEADER = 'Leopard-Notify-Subject'
+
       # Default NATS KV bucket used for durable JetStream replies.
       DEFAULT_BUCKET = 'leopard_replies'
 
@@ -32,7 +35,7 @@ module Rubyists
       VALID_KEY_RE = %r{\A[-/_=.a-zA-Z0-9]+\z}
 
       # Internal NATS and Leopard header prefixes stripped from durable reply envelopes.
-      INTERNAL_HEADER_PREFIXES = %w[Nats- Leopard-Reply-].freeze
+      INTERNAL_HEADER_PREFIXES = %w[Nats- Leopard-Reply- Leopard-Notify-].freeze
 
       @cache_mutex = Mutex.new
       @bucket_cache = ObjectSpace::WeakMap.new
@@ -168,8 +171,25 @@ module Rubyists
         target_bucket = resolve_bucket(wrapper, bucket)
         return warn_invalid_target(target_bucket, key) unless self.class.valid_target?(target_bucket, key)
 
-        kv = self.class.fetch_bucket(@jetstream, bucket: target_bucket, ttl: resolve_ttl(wrapper, ttl))
-        kv.put(key.to_s, JSON.generate(envelope))
+        encoded = JSON.generate(envelope)
+        revision = self.class.fetch_bucket(@jetstream, bucket: target_bucket, ttl: resolve_ttl(wrapper, ttl)).put(key.to_s, encoded)
+        publish_notification(wrapper, encoded)
+        revision
+      end
+
+      # Fires a best-effort core-NATS wake-up to the caller's notify subject after KV persistence.
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param encoded [String] JSON-encoded reply envelope.
+      #
+      # @return [void]
+      def publish_notification(wrapper, encoded)
+        subject = wrapper.respond_to?(:notify_subject) ? wrapper.notify_subject : nil
+        return if blank?(subject) || !@jetstream.respond_to?(:nc) || @jetstream.nc.nil?
+
+        @jetstream.nc.publish(subject.to_s, encoded)
+      rescue StandardError => e
+        @logger.warn('Failed to publish core-NATS durable reply notification', subject:, error: e.message) if @logger.respond_to?(:warn)
       end
 
       # Resolves the destination KV bucket from header, endpoint default, or store default.

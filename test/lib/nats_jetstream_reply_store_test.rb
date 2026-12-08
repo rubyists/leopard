@@ -8,6 +8,7 @@ require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_reply_store'
 class NatsJetstreamReplyStoreTest < Minitest::Test
   def setup
     @puts = []
+    @notifies = []
     @warnings = []
     @buckets = {}
     @jetstream = build_fake_jetstream
@@ -24,14 +25,18 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
     assert_empty @puts
   end
 
-  def test_writes_success_envelope_with_filtered_headers_to_requested_bucket
-    headers = { 'Leopard-Reply-Key' => 'cli1.msg-1', 'Leopard-Reply-Bucket' => 'custom_replies', 'Nats-Msg-Id' => 'm1', 'X-Trace' => 'abc' }
+  def test_writes_success_envelope_with_filtered_headers_and_publishes_notification
+    headers = {
+      'Leopard-Reply-Key' => 'billing.charge.msg-1', 'Leopard-Reply-Bucket' => 'custom_replies',
+      'Leopard-Notify-Subject' => '_INBOX.leopard.c1.t1', 'Nats-Msg-Id' => 'm1', 'X-Trace' => 'abc'
+    }
     @store.write_success(build_wrapper(headers), { charged: 50 })
 
     bucket, key, payload = @puts.first
 
-    assert_equal %w[custom_replies cli1.msg-1], [bucket, key]
+    assert_equal %w[custom_replies billing.charge.msg-1], [bucket, key]
     assert_equal({ 'status' => 'ok', 'data' => { 'charged' => 50 }, 'headers' => { 'X-Trace' => 'abc' } }, JSON.parse(payload))
+    assert_equal [['_INBOX.leopard.c1.t1', payload]], @notifies
   end
 
   def test_writes_failure_envelope_from_hash_and_string
@@ -63,13 +68,14 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
 
   def build_fake_jetstream
     puts_ref = @puts
+    notifies_ref = @notifies
     buckets_ref = @buckets
     kv_maker = method(:build_fake_kv)
-    js = Object.new
-    js.define_singleton_method(:key_value) do |name|
-      buckets_ref[name] ||= kv_maker.call(name, puts_ref)
+    nc = Object.new.tap { |c| c.define_singleton_method(:publish) { |sub, data| notifies_ref << [sub, data] } }
+    Object.new.tap do |js|
+      js.define_singleton_method(:nc) { nc }
+      js.define_singleton_method(:key_value) { |name| buckets_ref[name] ||= kv_maker.call(name, puts_ref) }
     end
-    js
   end
 
   def build_fake_kv(name, puts_ref)
