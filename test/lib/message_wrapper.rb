@@ -131,4 +131,15 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
     assert_equal %w[orders.charge.req-1 custom_replies 120 _INBOX.leopard.c1.t1],
       [wrapped.reply_key, wrapped.reply_bucket, wrapped.reply_ttl, wrapped.notify_subject]
   end
+
+  it 'skips JSON parsing for non-JSON Content-Type and allows middleware to replace data' do
+    binary = "\x08\x96\x01\xFF".b
+    proto_msg = FakeMsg.new(binary, { 'Content-Type' => 'application/x-protobuf' })
+    wrapped = Rubyists::Leopard::MessageWrapper.new(proto_msg)
+
+    assert_equal binary, wrapped.data
+    wrapped.data = { decoded: true }
+
+    assert_equal({ decoded: true }, wrapped.data)
+  end
 end
