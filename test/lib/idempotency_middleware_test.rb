@@ -23,7 +23,7 @@ class InMemoryIdempotencyStore
 
   def complete(key, value, token:)
     @events << [:complete, key]
-    raise 'cas mismatch' unless @records[key]&.fetch(:token) == token
+    raise Rubyists::Leopard::Idempotency::StoreError, 'cas mismatch' unless @records[key]&.fetch(:token) == token
 
     save(key, value)
   end
@@ -196,7 +196,66 @@ class IdempotencyMiddlewareResilienceTest < Minitest::Test
     assert_equal [:ack_sync], events
   end
 
+  def test_crash_before_complete_blocks_during_lease_and_reexecutes_after_expiry
+    side_effects, during_lease, after_expiry = simulate_crash_before_complete
+
+    assert_equal [Failure(:in_progress), Success('attempt-2'), %w[attempt-1 attempt-2]],
+      [during_lease, after_expiry, side_effects]
+    assert_equal 'completed', @store.records['crash-1'][:value]['status']
+  end
+
+  def test_handler_outliving_lease_allows_takeover_and_rejects_stale_complete
+    worker1_result, worker2_result, side_effects = simulate_lease_expiry_during_handler
+
+    assert_predicate worker1_result, :failure?
+    assert_equal [Success('worker-2'), %i[first second], 'worker-2'],
+      [worker2_result, side_effects, @store.records['slow-1'][:value]['result']]
+  end
+
   private
+
+  def simulate_crash_before_complete
+    side_effects = []
+    fail_once = stub_single_complete_failure
+    app = build_middleware(lease_ttl: 30) { |_| (side_effects << "attempt-#{side_effects.size + 1}") && Success(side_effects.last) }
+    app.call(build_wrapper(msg_id: 'crash-1'))
+    during_lease = app.call(build_wrapper(msg_id: 'crash-1'))
+    fail_once[0] = false
+    @now += 31
+    [side_effects, during_lease, app.call(build_wrapper(msg_id: 'crash-1'))]
+  end
+
+  def stub_single_complete_failure
+    flag = [true]
+    @store.define_singleton_method(:complete) do |k, v, token:|
+      raise Rubyists::Leopard::Idempotency::StoreError, 'crashed' if flag[0]
+
+      super(k, v, token:)
+    end
+    flag
+  end
+
+  def simulate_lease_expiry_during_handler
+    entered = Queue.new
+    release = Queue.new
+    side_effects = []
+    t1 = spawn_slow_worker(entered, release, side_effects)
+    entered.pop
+    @now += 31
+    w2 = build_middleware(lease_ttl: 30) { |_| (side_effects << :second) && Success('worker-2') }.call(build_wrapper(msg_id: 'slow-1'))
+    release << :go
+    [t1.value, w2, side_effects]
+  end
+
+  def spawn_slow_worker(entered, release, side_effects)
+    app = build_middleware(lease_ttl: 30) do |_|
+      side_effects << :first
+      entered << :ready
+      release.pop
+      Success('worker-1')
+    end
+    Thread.new { app.call(build_wrapper(msg_id: 'slow-1')) }
+  end
 
   def consumer_meta(consumer)
     Struct.new(:consumer, :stream, :sequence).new(consumer, 'ORDERS', Struct.new(:stream).new(1))

@@ -183,8 +183,9 @@ Leopard's JetStream transport enforces strict consumer-side delivery and acknowl
   finish before unsubscribing and closing the NATS connection
 * **`nak` on `Failure`** (`nak_delay:` is optional) and **`term` on unhandled exceptions**
 
-Full end-to-end exactly-once processing pairs this transport with `IdempotencyMiddleware` to
-deduplicate side effects across crashes between handler execution and `ack_sync`:
+Pairing this transport with `IdempotencyMiddleware` provides effectively-once processing
+(at-least-once delivery with deduplication across redeliveries and crashes between `store.complete`
+and `ack_sync`):
 
 * Configure the JetStream stream with a `duplicate_window` (and `retention: :workqueue` where appropriate)
 * Set a deterministic `Nats-Msg-Id` header when publishing
@@ -211,8 +212,9 @@ end
 ----
 
 * Uses `msg.msg_id` (`Nats-Msg-Id`), falling back to JetStream `<stream>:<stream_seq>`, or a custom `key:` proc
-* Marks completion in the store strictly *before* `ack_sync` runs so a crash before `ack_sync` never re-executes side effects
+* Marks completion in the store strictly *before* `ack_sync` runs so a crash between `store.complete` and `ack_sync` replays the cached result without re-running the handler
 * Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
+* *Lease boundaries and external side effects:* a crash between a handler's side effect and `store.complete` leaves the key `in_progress` until `lease_ttl` expires, after which redelivery takes over and re-executes the handler; a handler that outlives `lease_ttl` can also be taken over while still running (its late `store.complete` is rejected by CAS). Size `lease_ttl` safely above max handler runtime, and guard external side effects with their own idempotency key or transactional coordination
 * Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
