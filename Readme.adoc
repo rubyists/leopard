@@ -253,9 +253,10 @@ end
 * **Client middleware (`#use`):** transforms outbound `Client::Request` payloads/headers (e.g.
   Protobuf encoding) and inbound `Client::Response` objects (e.g. Protobuf decoding)
 * **Durable JetStream replies (`reply: true` / `#fetch_reply`):** pass `reply: true` (or
-  `reply: { bucket:, ttl: }`) to persist the handler's outcome in a NATS KV bucket with TTL before
-  `ack_sync` and await it via one lazy `kv.watch` per `(client, bucket)` pair, or recover results
-  later via `client.fetch_reply(msg_id, bucket:, client_id:)`
+  `reply: { bucket:, ttl: }`) to persist the handler's outcome in NATS KV at deterministic
+  `<subject>.<msg_id>` before `ack_sync`, wake up via a single per-client core-NATS inbox
+  (zero KV watchers or cross-pod fan-out), short-circuit pre-publish when a reply already exists
+  for an explicit `msg_id:`, or recover results from any pod via `client.fetch_reply(subject, msg_id)`
 * **Long-running resilience:** owned connections default to `reconnect: true` and
   `max_reconnect_attempts: -1` with SemanticLogger disconnect/reconnect callbacks
 
