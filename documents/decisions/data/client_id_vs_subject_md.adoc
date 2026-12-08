@@ -1,0 +1,156 @@
+= Durable Reply Key Comparison: `<client_id>.<msg_id>` vs `<subject>.<msg_id>`
+:date: 2026-12-07
+
+Empirical speed, fan-out scaling, and accuracy comparison backing `documents/decisions/accepted/deterministic-reply-key-and-core-nats-notify.adoc` (superseding key-scoping and KV watcher decisions in `documents/decisions/accepted/reply-in-a-key-for-durability.adoc`).
+
+== Test Environment
+
+* *Runtime*: Ruby `4.0.10` (`+PRISM [x86_64-linux]`)
+* *Broker*: NATS Server `2.11.6` with JetStream enabled (`nats://127.0.0.1:4222`, single local node)
+* *Worker*: `Rubyists::Leopard::NatsApiServer` with `:jetstream` transport (`ack_mode: :sync`, `fetch_timeout: 0.2`) and `NatsJetstreamReplyStore`
+* *Strategies compared*:
+** *Strategy A (`<client_id>.<msg_id>` + `kv.watch`)*: original ADR design using one ephemeral KV ordered consumer per `(client, bucket)` watching `<client_id>.>`
+** *Strategy B (`<subject>.<msg_id>` + `kv.watch`)*: naive deterministic key using one ephemeral KV ordered consumer per `(client, bucket)` watching `<subject>.>`
+** *Strategy C (`<subject>.<msg_id>` + core-NATS notify)*: accepted superseding ADR design (`Rubyists::Leopard::Client`) storing replies at `<subject>.<msg_id>`, waking up over one lazy core-NATS subscription (`_INBOX.leopard.<client_id>.*`), pre-checking KV for explicit `msg_id:` calls, and polling KV on `PubAck.duplicate == true`
+
+== Speed and Fan-Out Scaling
+
+=== Single-Client Sequential Durable Replies (300 requests, 5-call warmup)
+
+[cols="3,1,1,1,1,1,1", options="header"]
+|===
+| Strategy | Throughput (req/s) | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Server KV Consumers
+
+| A: `<client_id>.<msg_id>` + `kv.watch`
+| 1,374.7
+| 0.73
+| 0.55
+| 1.80
+| 3.13
+| 1
+
+| B: `<subject>.<msg_id>` + `kv.watch`
+| 1,461.4
+| 0.68
+| 0.62
+| 1.41
+| 2.24
+| 1
+
+| C: `<subject>.<msg_id>` + core-NATS notify (auto-UUID)
+| 1,218.0
+| 0.82
+| 0.79
+| 1.02
+| 2.07
+| 0
+|===
+
+* On a single client, all three strategies sit in the same sub-millisecond band (~0.55-0.79 ms p50)
+* Strategy C's ~0.2 ms p50 delta vs Strategy A reflects the full `Leopard::Client` request/middleware/dispatcher/monad wrapper vs the raw benchmark harness; tail latency is actually tighter (1.02 ms p95 / 2.07 ms p99 vs 1.80 ms p95 / 3.13 ms p99) with zero server-side KV consumers
+
+=== Pre-Publish KV Short-Circuit (Strategy C, 100 explicit `msg_id:` requests)
+
+[cols="3,1,1,1,1,1,1", options="header"]
+|===
+| Path | Throughput (req/s) | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Stream Publishes
+
+| Auto-UUID (no pre-check, baseline)
+| 1,218.0
+| 0.82
+| 0.79
+| 1.02
+| 2.07
+| 1 per call
+
+| Explicit `msg_id:` — KV miss (first call)
+| 755.8
+| 1.32
+| 1.28
+| 1.84
+| 2.63
+| 1 per call
+
+| Explicit `msg_id:` — KV hit (short-circuit)
+| 1,954.3
+| 0.51
+| 0.50
+| 0.72
+| 0.85
+| 0 (bypassed)
+|===
+
+* Auto-generated UUID calls pay zero pre-check overhead
+* Explicit `msg_id:` calls pay one `kv.get` (~0.49 ms p50 locally) on first execution and short-circuit at ~0.50 ms p50 (~2.5x faster than a miss, 1,954 req/s) on retries with zero stream publishes and zero worker executions
+
+=== Multi-Pod Concurrent Fan-Out (10 client pods x 50 calls = 500 replies on 1 subject)
+
+[cols="3,1,1,1,1,1,1", options="header"]
+|===
+| Strategy | Throughput (req/s) | p50 (ms) | p99 (ms) | Server KV Consumers | Total Reply Deliveries | Fan-Out Multiplier
+
+| A: `<client_id>.<msg_id>` + `kv.watch`
+| 1,289.6
+| 7.69
+| 12.43
+| 10
+| 500
+| 1.0x
+
+| B: `<subject>.<msg_id>` + `kv.watch`
+| 536.2
+| 18.20
+| 30.73
+| 10
+| 5,000
+| 10.0x
+
+| C: `<subject>.<msg_id>` + core-NATS notify
+| 1,081.5
+| 8.31
+| 24.50
+| 0
+| 500
+| 1.0x
+|===
+
+* Strategy B degrades linearly with pod count (`O(P * R)` deliveries): at just 10 pods, throughput drops 2.4x (536 req/s) and p50 latency rises 2.4x (18.2 ms) because every pod receives all 500 replies (5,000 deliveries)
+* At 50 pods and 2,000 req/s, Strategy B would fan out 100,000 KV watch deliveries/sec across 50 ordered JetStream consumers; Strategy C stays at 2,000 targeted core-NATS deliveries/sec (`O(R)`) with 0 KV consumers
+
+== Accuracy and Recovery Correctness
+
+All scenarios below were executed live against NATS JetStream (`2.11.6`):
+
+[cols="3,2,2", options="header"]
+|===
+| Scenario | `<client_id>.<msg_id>` (Strategy A) | `<subject>.<msg_id>` + core-NATS notify (Strategy C)
+
+| Normal durable reply (happy path)
+| 100% accurate
+| 100% accurate
+
+| Pod A dies in-flight inside `duplicate_window`, Pod B retries same `msg_id:` (5 live trials, 250 ms worker, 80 ms timeout)
+| *0 / 5 recovered (0%)* — deadlocks until JetStream's 2-minute `duplicate_window` expires because worker writes `<pod_a>.<msg_id>` while Pod B watches `<pod_b>.<msg_id>`
+| *5 / 5 recovered (100%)* — JetStream returns `PubAck.duplicate == true`, Pod B polls `<subject>.<msg_id>` until ready (5 stream msgs, 5 handler executions)
+
+| Cross-subject reuse of the same `msg_id` from one client (`order-42` on `sub1` then `sub2` sharing a reply bucket)
+| *Data loss / overwrite* — `sub2` overwrote `shared.order-42` (`from_sub1` lost, only `from_sub2` remained)
+| *100% isolated* — `sub1.order-42` (`from_sub1`) and `sub2.order-42` (`from_sub2`) preserved independently
+
+| Stateless `fetch_reply` from a different pod (caller knows only `subject` and `msg_id`)
+| *Fails* — requires persisting and passing Pod A's `client_id` out-of-band
+| *100% recoverable* — `client.fetch_reply(subject, msg_id)` requires no `client_id`
+
+| Retry after original call already completed (explicit `msg_id:`)
+| Re-publishes to stream (deadlocks inside `duplicate_window` or re-runs worker outside it)
+| *100% recovered from KV* — bypasses NATS publish and worker execution completely
+
+| Dropped live notification (e.g. client reconnect between publish and reply)
+| KV watch ordered consumer replays missed events automatically
+| Falls back to `kv.get("<subject>.<msg_id>")` after timeout window; 100% recoverable via KV
+|===
+
+== Summary
+
+* *Speed*: Strategy C matches Strategy A's `1.0x` per-pod delivery isolation and sub-millisecond single-client latency while eliminating all server-side KV consumers (`0` vs `P * B`) and avoiding Strategy B's `O(P * R)` fan-out collapse
+* *Accuracy*: `<client_id>.<msg_id>` fails both Kubernetes pod-death recovery inside JetStream's `duplicate_window` (0/5 recovered) and cross-subject `msg_id` isolation (silent overwrite); `<subject>.<msg_id>` + core-NATS notify achieves 100% accuracy across all tested failure modes
