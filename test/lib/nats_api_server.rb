@@ -49,32 +49,134 @@ describe 'Rubyists::Leopard::NatsApiServer' do # rubocop:disable Metrics/BlockLe
     assert_equal blk, endpoint.handler
   end
 
-  it 'registers a jetstream endpoint with options' do
-    blk = proc {}
-    @klass.jetstream_endpoint(
-      :events,
-      stream: 'EVENTS',
-      subject: 'events.created',
-      durable: 'events-consumer',
-      consumer: { max_deliver: 5 },
-      batch: 10,
-      fetch_timeout: 2,
-      nak_delay: 1,
-      &blk
-    )
+  it 'defaults transport to :service_api' do
+    assert_equal :service_api, @klass.transport
+  end
 
-    assert_equal 1, @klass.jetstream_endpoints.length
+  it 'allows top-level transport :jetstream declaration with default options' do
+    @klass.transport :jetstream, batch: 3, ack_sync_timeout: 8, consumer: { ack_wait: 20 }
+    @klass.endpoint(:events, subject: 'events.created') { |msg| Dry::Monads::Success(msg.data) }
+
+    assert_equal :jetstream, @klass.transport
+    ep = @klass.jetstream_endpoints.first
+
+    assert_equal 'events.created', ep.subject
+    assert_equal Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('events.created'), ep.durable
+    assert_equal 3, ep.batch
+    assert_equal 8, ep.ack_sync_timeout
+    assert_equal({ ack_wait: 20 }, ep.consumer)
+  end
+
+  it 'raises ConfigurationError for unknown transport' do
+    assert_raises(Rubyists::Leopard::ConfigurationError) { @klass.transport :unknown }
+    assert_raises(Rubyists::Leopard::ConfigurationError) { @klass.endpoint(:foo, transport: :unknown) { :ok } }
+  end
+
+  it 'rejects durable: false on JetStream endpoints' do
+    @klass.transport :jetstream
+
+    assert_raises(Rubyists::Leopard::ConfigurationError) do
+      @klass.endpoint(:events, durable: false) { :ok }
+    end
+  end
+
+  it 'emits a deprecation notice for jetstream_endpoint while preserving behavior' do
+    blk = proc {}
+    warnings = []
+    @klass.config.logger = Object.new
+    @klass.config.logger.define_singleton_method(:warn) { |msg| warnings << msg }
+
+    assert_output('', /\[DEPRECATION\].*jetstream_endpoint/) do
+      @klass.jetstream_endpoint(
+        :events,
+        stream: 'EVENTS', subject: 'events.created', durable: 'events-consumer',
+        consumer: { max_deliver: 5 }, batch: 10, fetch_timeout: 2, nak_delay: 1, &blk
+      )
+    end
+
+    assert_match(/DEPRECATION/, warnings.first)
     endpoint = @klass.jetstream_endpoints.first
 
-    assert_equal :events, endpoint.name
-    assert_equal 'EVENTS', endpoint.stream
-    assert_equal 'events.created', endpoint.subject
-    assert_equal 'events-consumer', endpoint.durable
-    assert_equal({ max_deliver: 5 }, endpoint.consumer)
-    assert_equal 10, endpoint.batch
-    assert_equal 2, endpoint.fetch_timeout
-    assert_equal 1, endpoint.nak_delay
-    assert_equal blk, endpoint.handler
+    assert_equal [:events, 'EVENTS', 'events.created', 'events-consumer'],
+      [endpoint.name, endpoint.stream, endpoint.subject, endpoint.durable]
+    assert_equal [{ max_deliver: 5 }, 10, 2, 1, blk],
+      [endpoint.consumer, endpoint.batch, endpoint.fetch_timeout, endpoint.nak_delay, endpoint.handler]
+  end
+
+  it 'preserves legacy endpoint-name durable default for jetstream_endpoint when durable is omitted' do
+    assert_output('', /\[DEPRECATION\]/) do
+      @klass.jetstream_endpoint(:events, subject: 'events.created') { |msg| Dry::Monads::Success(msg.data) }
+    end
+
+    assert_equal 'events', @klass.jetstream_endpoints.first.durable
+  end
+
+  it 'cleans up started transports if a later transport fails to start' do
+    @klass.endpoint(:health) { :ok }
+    @klass.endpoint(:events, transport: :jetstream, subject: 'events.created') { :ok }
+
+    stopped = []
+    good = Object.new
+    good.define_singleton_method(:start) { nil }
+    good.define_singleton_method(:stop) { stopped << :good }
+    good.define_singleton_method(:service) { Object.new }
+    bad = Object.new
+    bad.define_singleton_method(:start) { raise 'js boom' }
+    bad.define_singleton_method(:stop) { stopped << :bad }
+
+    worker = @klass.new
+    worker.define_singleton_method(:connect_client) { |_| @client = Object.new }
+    worker.define_singleton_method(:build_transport) { |name, *_, **_| name == :service_api ? good : bad }
+
+    assert_raises(RuntimeError) { worker.setup_worker(nats_url: 'nats://localhost:4222') }
+    assert_equal %i[bad good], stopped
+  end
+
+  it 'skips Service API registration for pure JetStream workers' do
+    @klass.transport :jetstream
+    @klass.endpoint(:events, subject: 'events.created', durable: 'events-worker') { |msg| Dry::Monads::Success(msg.data) }
+
+    services_called = false
+    fake_consumer = Object.new
+    fake_consumer.define_singleton_method(:start) { nil }
+    fake_consumer.define_singleton_method(:stop) { nil }
+    consumer_class = Object.new
+    consumer_class.define_singleton_method(:new) { |**_| fake_consumer }
+
+    services = Object.new
+    services.define_singleton_method(:add) { |*_| services_called = true }
+    client = Struct.new(:services, :jetstream, :subscription_executor, :closed).new(services, Object.new, nil, false)
+    client.define_singleton_method(:close) { self.closed = true }
+
+    worker = @klass.new
+    worker.define_singleton_method(:connect_client) { |_| @client = client }
+    worker.define_singleton_method(:jetstream_consumer_class) { consumer_class }
+    worker.setup_worker(nats_url: 'nats://localhost:4222')
+
+    refute services_called
+    assert_nil worker.instance_variable_get(:@service)
+    assert_equal fake_consumer, worker.instance_variable_get(:@jetstream_consumer)
+    assert_includes @klass.send(:prometheus_metrics, [worker]), 'leopard_subject_busy_slots'
+
+    worker.stop
+
+    assert client.closed
+  end
+
+  it 'resolves transport precedence: endpoint > runtime > top-level > :service_api' do
+    @klass.transport :service_api
+    @klass.endpoint(:default_ep) { :ok }
+    @klass.endpoint(:pinned_srv, transport: :service_api) { :ok }
+    @klass.endpoint(:pinned_js, transport: :jetstream) { :ok }
+
+    worker = @klass.new
+    by_default = worker.send(:partition_endpoints, nil)
+    by_runtime = worker.send(:partition_endpoints, :jetstream)
+
+    assert_equal %i[default_ep pinned_srv], by_default[:service_api].map(&:name)
+    assert_equal [:pinned_js], by_default[:jetstream].map(&:name)
+    assert_equal [:pinned_srv], by_runtime[:service_api].map(&:name)
+    assert_equal %i[default_ep pinned_js], by_runtime[:jetstream].map(&:name)
   end
 
   it 'registers a group' do

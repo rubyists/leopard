@@ -87,4 +87,48 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
 
     assert_equal({ code: 422 }, msg.error_block_called_with)
   end
+
+  it 'exposes Nats-Msg-Id via msg_id' do
+    id_msg = FakeMsg.new('{"foo":1}', { 'Nats-Msg-Id' => 'order-123' })
+
+    assert_equal 'order-123', Rubyists::Leopard::MessageWrapper.new(id_msg).msg_id
+    assert_nil wrapper.msg_id
+  end
+
+  it 'exposes metadata for JetStream messages and returns nil otherwise' do
+    meta = Struct.new(:num_delivered).new(1)
+    js_msg = FakeMsg.new('{"foo":1}')
+    js_msg.define_singleton_method(:metadata) { meta }
+
+    assert_equal meta, Rubyists::Leopard::MessageWrapper.new(js_msg).metadata
+    assert_nil wrapper.metadata
+  end
+
+  it 'returns nil metadata when raw raises NotJSMessage' do
+    require 'nats/client'
+    non_js = FakeMsg.new('{"foo":1}')
+    non_js.define_singleton_method(:metadata) { raise NATS::JetStream::Error::NotJSMessage, 'not js' }
+
+    assert_nil Rubyists::Leopard::MessageWrapper.new(non_js).metadata
+  end
+
+  it 'returns nil metadata for real non-JetStream NATS::Msg instances' do
+    require 'nats/client'
+    non_js = NATS::Msg.new(subject: 'orders.get', reply: '_INBOX.abc123', data: '{"id":1}')
+
+    assert_nil Rubyists::Leopard::MessageWrapper.new(non_js).metadata
+  end
+
+  it 'exposes durable JetStream reply headers' do
+    reply_msg = FakeMsg.new('{"foo":1}', {
+      'Leopard-Reply-Key' => 'orders.charge.req-1',
+      'Leopard-Reply-Bucket' => 'custom_replies',
+      'Leopard-Reply-TTL' => '120',
+      'Leopard-Notify-Subject' => '_INBOX.leopard.c1.t1',
+    })
+    wrapped = Rubyists::Leopard::MessageWrapper.new(reply_msg)
+
+    assert_equal %w[orders.charge.req-1 custom_replies 120 _INBOX.leopard.c1.t1],
+      [wrapped.reply_key, wrapped.reply_bucket, wrapped.reply_ttl, wrapped.notify_subject]
+  end
 end

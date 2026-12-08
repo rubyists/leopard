@@ -46,7 +46,7 @@ module Rubyists
         end
       end
 
-      # Builds the terminal application that runs the handler and dispatches transport callbacks.
+      # Runs the handler and dispatches its callback; callback errors propagate so `ack_sync` timeouts never trigger `term`.
       #
       # @param handler [Proc] The endpoint handler to execute.
       # @param callbacks [Hash{Symbol => #call}] Transport callbacks keyed by outcome.
@@ -54,32 +54,45 @@ module Rubyists
       # @return [Proc] The terminal application for the middleware chain.
       def base_app(handler, callbacks)
         lambda do |wrapper|
-          result = execute_handler.call(wrapper, handler)
-          process_result(wrapper, result, callbacks)
+          result, callback = run_handler(wrapper, handler, callbacks)
+          return result unless callback
+
+          callback.call(wrapper, result)
           # TODO: document that middleware functions are expected to propagate result
           # https://github.com/rubyists/leopard/issues/48
           result
-        rescue StandardError => e
-          logger.error 'Error processing message: ', e
-          callbacks[:on_error].call(wrapper, e)
-          Dry::Monads::Result::Failure.new(e)
         end
       end
 
-      # Routes a {Dry::Monads::Result} to the appropriate transport callback.
+      # Executes the handler and resolves its outcome callback, routing handler exceptions to `:on_error`.
       #
       # @param wrapper [MessageWrapper] The wrapped transport message.
+      # @param handler [Proc] The endpoint handler to execute.
+      # @param callbacks [Hash{Symbol => #call}] Transport callbacks keyed by outcome.
+      #
+      # @return [Array(Dry::Monads::Result, #call, nil)] The handler result and resolved callback, or `nil` on error.
+      def run_handler(wrapper, handler, callbacks)
+        result = execute_handler.call(wrapper, handler)
+        [result, resolve_callback(result, callbacks)]
+      rescue StandardError => e
+        logger.error 'Error processing message: ', e
+        callbacks[:on_error].call(wrapper, e)
+        [Dry::Monads::Result::Failure.new(e), nil]
+      end
+
+      # Selects the transport callback matching a {Dry::Monads::Result}.
+      #
       # @param result [Dry::Monads::Result] The handler result to route.
       # @param callbacks [Hash{Symbol => #call}] Transport callbacks keyed by outcome.
       #
-      # @return [Object] The callback return value for the routed result.
+      # @return [#call] The transport callback for the routed result.
       # @raise [ResultError] If the handler returned a non-result object.
-      def process_result(wrapper, result, callbacks)
+      def resolve_callback(result, callbacks)
         case result
         in Dry::Monads::Success
-          callbacks[:on_success].call(wrapper, result)
+          callbacks[:on_success]
         in Dry::Monads::Failure
-          callbacks[:on_failure].call(wrapper, result)
+          callbacks[:on_failure]
         else
           logger.error('Unexpected result: ', result:)
           raise ResultError, "Unexpected Response from Handler, must respond with a Success or Failure monad: #{result}"

@@ -110,6 +110,23 @@ module Rubyists
       #
       # @return [void]
       def accumulate_worker_metrics(worker, worker_index, subject_metrics)
+        transports = worker.instance_variable_get(:@transports)
+        if transports
+          transports.each { |transport| subject_metrics.concat(transport.subject_metrics(worker_index)) }
+          return
+        end
+
+        accumulate_legacy_service_metrics(worker, worker_index, subject_metrics)
+      end
+
+      # Appends per-subject metrics directly from `@service` for workers without `@transports`.
+      #
+      # @param worker [Object] A Leopard worker instance or mock.
+      # @param worker_index [Integer] Position of this worker in the workers array.
+      # @param subject_metrics [Array<Hash>] Accumulator for per-worker-per-subject metric rows.
+      #
+      # @return [void]
+      def accumulate_legacy_service_metrics(worker, worker_index, subject_metrics)
         service = worker.instance_variable_get(:@service)
         return unless service
 

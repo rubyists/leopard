@@ -1,0 +1,37 @@
+= ADR: Deterministic `<subject>.<msg_id>` Reply Keys and Core-NATS Notifications
+:status: Accepted
+:date: 2026-12-07
+
+*Status*: Accepted +
+*Date*: 2026-12-07 +
+*Supersedes*: Key-scoping and KV watcher decisions in `reply-in-a-key-for-durability.adoc`
+
+== Context
+
+`reply-in-a-key-for-durability.adoc` proposed scoping reply keys to `<client_id>.<msg_id>` and using one lazy `kv.watch("<client_id>.*")` per `(client, bucket)` pair. That design has two limitations in Kubernetes production deployments:
+
+* *Pod-death deadlock inside JetStream's `duplicate_window`*: If Pod A times out and dies while a worker is still executing `msg_id`, Pod B retrying the same `msg_id` uses a different `<client_id>` key; JetStream drops Pod B's duplicate publish, so the worker never writes Pod B's key and Pod B times out even though the reply exists under Pod A's key
+* *Watcher fan-out vs isolation*: Switching the KV watcher to `<subject>.>` fixes cross-pod lookup, but fans out every reply on `subject` to every watching pod at thousands of requests/sec and still creates JetStream ordered consumers on the KV stream
+
+== Decision
+
+Decouple *durable reply storage* from *live client notification*:
+
+* *Deterministic KV key*: Store durable replies at `<subject>.<msg_id>` (overridable via `reply: { key: }`) with TTL, independent of which pod originated the call
+* *Core-NATS wake-up*: Each client holds one lazy core-NATS subscription (`_INBOX.leopard.<client_id>.*`) and stamps `Leopard-Notify-Subject: _INBOX.leopard.<client_id>.<token>` on outbound `reply: true` calls; after `kv.put` succeeds (and before `ack_sync`), the server fires a best-effort core-NATS publish of the reply envelope to `Leopard-Notify-Subject`
+* *Pre-publish short-circuit*: When the caller supplies an explicit `msg_id:` (or `reply: { key: }`), the client checks `kv.get("<subject>.<msg_id>")` before publishing and returns any existing reply immediately, bypassing the NATS publish altogether
+* *Duplicate/reconnect fallback*: When JetStream returns `PubAck.duplicate == true` (another pod's in-flight publish owns the original notify subject) or if a core-NATS notification is missed across a reconnect, the client polls `kv.get("<subject>.<msg_id>")` until the reply lands or `timeout:` expires
+* *Client-ID-free `#fetch_reply`*: `client.fetch_reply(subject, msg_id, ...)` reads `<subject>.<msg_id>` directly from any pod without tracking the originating `client_id`
+
+== Consequences
+
+=== Positive
+
+* Zero `kv.watch` JetStream consumers and zero cross-pod reply fan-out at thousands of requests/sec
+* Full Kubernetes pod-death recovery inside and outside JetStream's `duplicate_window`
+* Retried calls for already-completed explicit `msg_id`s bypass NATS publishing completely
+
+=== Trade-offs
+
+* Adds one best-effort core-NATS publish per opted-in durable reply on the server after `kv.put`
+* Replies for duplicate in-flight retries (`PubAck.duplicate == true`) use short-interval `kv.get` polling instead of instant push notification

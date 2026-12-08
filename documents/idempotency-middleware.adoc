@@ -1,0 +1,208 @@
+= Idempotency Middleware with Pluggable Store (Default: NATS KV)
+
+== Goal
+
+Complete end-to-end exactly-once processing in Leopard by adding an idempotency
+middleware that guards handler side effects across worker crashes and JetStream
+redeliveries.
+
+The middleware defaults to a NATS JetStream KeyValue (`NATS::KeyValue`) store
+and defines a small pluggable store interface so external backends (Redis,
+Postgres, Memcached, etc.) can be added later without changing middleware logic.
+
+== Roadmap Context
+
+* *Release 1 (current PR):* Pluggable transport layer (`transport :jetstream` vs
+  default `:service_api`) with hardened consumer delivery (`ack_policy: 'explicit'`,
+  `ack_sync` double-ack, synchronized `in_progress` heartbeats, `batch: 1`,
+  drain-first shutdown, and `MessageWrapper#msg_id` / `#metadata`)
+* *Release 2 (this plan):* Idempotency middleware defaulting to NATS KV with a
+  pluggable store contract
+* *Release 3 (planned):* `leopard/client` drop-in client generating
+  deterministic `Nats-Msg-Id` headers and supporting both Service API and
+  JetStream transports for full end-to-end exactly-once client and server flows
+
+== Why Consumer Hardening Alone Is Not Enough
+
+Even with `ack_sync`, `in_progress` heartbeats, and stream publish deduplication
+(`Nats-Msg-Id` + `duplicate_window`), a worker can crash *after* executing a
+handler side effect and *before* `ack_sync` reaches NATS. JetStream will then
+redeliver the message to another worker. Recording message completion in an
+idempotency store before `ack_sync` closes that window.
+
+== Store Contract
+
+Every idempotency store implements four small methods:
+
+* `claim(key, value)` -> atomically creates a record only if absent, returning
+  `[:claimed, token]` or `[:exists, record]`
+* `complete(key, value, token:)` -> atomically transitions an owned claim to
+  `completed` using the claim token (CAS), raising on token mismatch
+* `release(key, token:)` -> deletes an owned `in_progress` claim so a retryable
+  failure can be retried on redelivery
+* `takeover(key, value, token:)` -> atomically replaces a stale `in_progress`
+  claim whose lease has expired, returning `[:claimed, new_token]` or
+  `[:conflict, current_record]`
+
+Future backends map directly to this contract:
+
+* *NATS KV (default):* `kv.create`, `kv.update(last:)`, `kv.delete(last:)`,
+  `kv.get`
+* *Redis (future):* `SET key val NX PX ttl` plus Lua CAS for `complete` /
+  `release` / `takeover`
+* *Postgres (future):* `INSERT ... ON CONFLICT DO NOTHING` plus versioned
+  `UPDATE` / `DELETE`
+* *Memcached (future):* `add` plus `cas` / `delete`
+
+== Default Store: NATS JetStream KeyValue
+
+`Rubyists::Leopard::Idempotency::Stores::NatsKv` uses `nats-pure`'s built-in
+`NATS::KeyValue` client (zero new gem dependencies):
+
+* Bucket resolution: binds an existing bucket via `jetstream.key_value(bucket)`
+  or creates it on demand via `jetstream.create_key_value(bucket:, ttl:, ...)`
+  (default bucket name derived from service/listener, configurable via `bucket:`)
+* `claim`: calls `kv.create(key, payload)` (`Nats-Expected-Last-Subject-Sequence: 0`),
+  catching `NATS::KeyValue::KeyWrongLastSequenceError` and fetching the current
+  entry via `kv.get(key)`
+* `complete`: calls `kv.update(key, payload, last: revision)`
+* `release`: calls `kv.delete(key, last: revision)`
+* `takeover`: calls `kv.update(key, payload, last: stale_revision)`
+* Key validation: keys must match `NATS::KeyValue::VALID_KEY_RE`
+  (`/\A[-\/_=\.a-zA-Z0-9]+$/` and no leading/trailing `.`); keys with
+  unsupported characters are hashed deterministically (SHA-256 hex)
+
+== Middleware Lifecycle & State Machine
+
+=== Key Extraction
+
+* Default key: `wrapper.msg_id` (`Nats-Msg-Id` header)
+* Optional fallback: `stream:stream_seq` from `wrapper.metadata`, or a custom
+  `key: ->(wrapper) { ... }` proc
+* Missing key policy (`on_missing_key:`): `:reject` (returns `Failure` so
+  strict listeners never silently bypass deduplication) or `:passthrough`
+
+=== Record States
+
+Stored JSON record: `{ "status" => "in_progress" | "completed", "expires_at" => ..., "result" => ... }`
+
+. *No record exists:*
+  .. `claim` creates an `in_progress` record with a lease (`lease_ttl`,
+     defaulting to consumer `ack_wait` or 30s)
+  .. Handler runs
+  .. On `Success(val)`: `complete` marks the record `completed` (optionally
+     storing serialized `val` for Service API replay) *before* `ack_sync`
+  .. On `Failure(err)`: `release` deletes the `in_progress` claim so JetStream
+     redelivery can retry cleanly
+  .. On unhandled exception: `release` deletes the claim (or marks `failed`
+     when configured) and lets `MessageProcessor` run `:on_error` (`term`)
+. *Record is `completed`:*
+  .. Skip handler execution (no duplicate side effects)
+  .. Return `Success(cached_result)` so JetStream calls `ack_sync` and clears
+     the duplicate delivery
+. *Record is `in_progress`:*
+  .. If `now < expires_at`: another worker is actively processing the message;
+     return `Failure(:in_progress)` so JetStream `nak`s (with delay) instead of
+     running concurrently
+  .. If `now >= expires_at`: previous owner crashed; attempt atomic `takeover`
+     with CAS so only one recovery worker wins
+
+=== Critical Ordering: `complete` Must Happen Before `ack_sync`
+
+[IMPORTANT]
+====
+In `MessageProcessor#base_app`, transport callbacks (`ack_sync` / `nak` / `term`)
+currently execute inside the terminal lambda *before* returning up the
+middleware chain. If `IdempotencyMiddleware` marked a key `completed` only after
+`@app.call(wrapper)` returned, a crash between handler execution and `ack_sync`
+would leave the key `in_progress` instead of `completed`.
+====
+
+To ensure `complete` runs strictly *after* the handler succeeds and *before*
+`ack_sync` runs, PR 2 will adjust `MessageProcessor` so middleware wraps
+handler execution (before terminal transport callback dispatch), while keeping
+all existing middleware contracts (`@app.call(wrapper)` returning
+`Dry::Monads::Result`) intact.
+
+== DSL Usage
+
+[source,ruby]
+----
+class BillingListener
+  include Rubyists::Leopard::NatsApiServer
+
+  transport :jetstream
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'billing_idempotency',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'billing.charge', durable: 'billing-charge-worker' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+----
+
+Custom store injection for future backends:
+
+[source,ruby]
+----
+use Rubyists::Leopard::IdempotencyMiddleware, store: MyRedisIdempotencyStore.new(redis)
+----
+
+== Architecture & File Plan
+
+=== New Files
+
+* `lib/leopard/idempotency/stores/nats_kv.rb` — default NATS KV store adapter
+* `lib/leopard/idempotency_middleware.rb` — middleware implementing the claim /
+  complete / release / takeover state machine
+
+=== Modified Files
+
+* `lib/leopard/message_processor.rb` — invoke terminal transport callbacks
+  after the middleware chain settles so `complete` executes before `ack_sync`
+* `lib/leopard/nats_api_server.rb` — provide worker NATS/JetStream access to
+  middleware that needs the default NATS KV bucket without extra connections
+* `lib/leopard.rb` — require the middleware and NATS KV store
+* `Readme.adoc` & `examples/` — document end-to-end exactly-once setup with
+  `IdempotencyMiddleware`
+
+== Verification Plan
+
+=== Unit Tests
+
+* `test/lib/idempotency/stores/nats_kv_test.rb`:
+  ** `claim`, `complete`, `release`, `takeover`, key sanitization, bucket
+     lookup/creation, and CAS conflict handling
+* `test/lib/idempotency_middleware_test.rb`:
+  ** Fresh key claims, executes handler, completes before `ack_sync`
+  ** Duplicate `completed` key skips handler and returns `Success`
+  ** Active `in_progress` key returns `Failure` without running handler
+  ** Stale `in_progress` key performs atomic CAS takeover (single winner)
+  ** Retryable `Failure` releases claim so next attempt executes
+  ** Missing key obeys `:reject` vs `:passthrough`
+  ** Works with a custom pluggable store double
+
+=== Live Integration Tests (`test/integration/idempotency_integration_test.rb`)
+
+. Simulated crash after handler execution and before `ack_sync`: redelivered
+  message hits `completed` in NATS KV, skips handler, and `ack_sync`s
+  (side effect executes strictly once)
+. Two concurrent workers racing on the same `Nats-Msg-Id`: only one executes
+  the handler
+. Retryable `Failure` releases the KV claim and succeeds on redelivery
+. Stale `in_progress` claim expires and is recovered exactly once via CAS
+  takeover
+. Bucket TTL expires completed records cleanly
+
+== Acceptance Criteria
+
+* `IdempotencyMiddleware` defaults to NATS KV with zero new gem dependencies
+* Side effects execute strictly once even when a worker crashes between handler
+  completion and `ack_sync`
+* Store contract cleanly supports adding Redis, Postgres, Memcached, or custom
+  stores without modifying middleware internals
+* `bundle exec rake ci` passes with zero RuboCop offenses and 100% YARD
+  documentation coverage
