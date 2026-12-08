@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/rubyists/leopard/compare/v0.3.1...v0.3.2) (2026-12-08)
+
+
+### Features
+
+* add pluggable JetStream transport layer defaulting to Service API ([#65](https://github.com/rubyists/leopard/issues/65)) ([72bcdb4](https://github.com/rubyists/leopard/commit/72bcdb4eccf4c55ed5925515163e1a9846963cef))
+
 ## [0.3.1](https://github.com/rubyists/leopard/compare/v0.3.0...v0.3.1) (2026-10-08)
 
 
