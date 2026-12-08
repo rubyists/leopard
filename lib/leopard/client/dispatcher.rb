@@ -142,16 +142,16 @@ module Rubyists
         #
         # @param request [Request] Outbound request.
         # @param msg [NATS::Msg] Raw Service API reply.
-        # @param reply_headers [Hash] Reply headers.
+        # @param headers [Hash] Reply headers.
         # @param body [Object, nil] Already-parsed body, when available.
         #
         # @return [Dry::Monads::Result]
-        def normalize_service_api_cutover(request, msg, reply_headers, body = nil)
+        def normalize_service_api_cutover(request, msg, headers, body = nil)
           @resolver&.update(request.subject, :service_api, reason: 'received Service API reply on JetStream subject')
           request.transport = :service_api
-          return Wire.service_error_failure(request, msg, reply_headers) if Wire.service_error?(reply_headers)
+          return Wire.service_error_failure(request, msg, headers) if Wire.service_error?(headers)
 
-          Wire.success_response(request, data: body.nil? ? Wire.parse_data(msg.data) : body, headers: reply_headers, raw: msg)
+          Wire.success_response(request, data: body.nil? ? Wire.parse_data(msg.data, headers:) : body, headers:, raw: msg)
         end
 
         # Sends a Service API request/reply call and decodes normal, error, or zero-gap PubAck replies.
@@ -173,7 +173,7 @@ module Rubyists
         #
         # @return [Dry::Monads::Result]
         def decode_service_api_reply(request, msg, headers)
-          body = Wire.parse_data(msg.data)
+          body = Wire.parse_data(msg.data, headers:)
           return Wire.success_response(request, data: body, headers:, raw: msg) unless confirmed_cutover?(request, body, headers)
 
           request.transport = :jetstream

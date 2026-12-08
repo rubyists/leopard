@@ -56,17 +56,29 @@ module Rubyists
           payload.is_a?(String) ? payload : JSON.generate(payload)
         end
 
-        # Parses JSON response payloads, returning raw String bytes on non-JSON or binary replies.
+        # Parses JSON response payloads, returning raw String bytes on non-JSON content types or parse failures.
         #
         # @param raw [String, nil] Raw response body.
+        # @param headers [Hash] Optional response headers used to skip JSON parsing for binary content types.
         #
         # @return [Object] Parsed JSON value or raw String.
-        def parse_data(raw)
+        def parse_data(raw, headers: {})
           return '' if raw.nil? || raw.empty?
+          return raw unless json_content_type?(headers)
 
           JSON.parse(raw)
         rescue JSON::ParserError
           raw
+        end
+
+        # Reports whether `headers` indicates JSON or omits `Content-Type`.
+        #
+        # @param headers [Hash] Response headers.
+        #
+        # @return [Boolean]
+        def json_content_type?(headers)
+          ct = headers.find { |k, _| k.to_s.casecmp?('content-type') }&.last.to_s.strip
+          ct.empty? || ct.downcase.include?('json')
         end
 
         # Reports whether response headers indicate a NATS Service API error reply.
@@ -155,7 +167,7 @@ module Rubyists
             request,
             code: headers[ERROR_CODE_HEADER] || '500',
             description: headers[ERROR_HEADER] || 'Service error',
-            data: parse_data(msg.data),
+            data: parse_data(msg.data, headers:),
             headers:,
             raw: msg,
           )

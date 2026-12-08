@@ -79,12 +79,24 @@ module Rubyists
           envelope = JSON.parse(raw_json)
           request = Request.new(subject:, msg_id:, transport: :jetstream)
           headers = envelope['headers'].is_a?(Hash) ? envelope['headers'] : {}
-          return Wire.success_response(request, data: envelope['data'], headers:, raw:) if envelope['status'] == 'ok'
+          data = decode_envelope_data(envelope)
+          return Wire.success_response(request, data:, headers:, raw:) if envelope['status'] == 'ok'
 
           Wire.failure_response(
             request, code: envelope['code'] || '500', description: envelope['description'] || 'Handler error',
-            data: envelope['data'], headers:, raw:
+            data:, headers:, raw:
           )
+        end
+
+        # Decodes envelope `'data'`, restoring binary `ASCII-8BIT` bytes when `'data_encoding'` is `'base64'`.
+        #
+        # @param envelope [Hash] Parsed JSON reply envelope.
+        #
+        # @return [Object]
+        def decode_envelope_data(envelope)
+          return envelope['data'].unpack1('m0').b if envelope['data_encoding'] == 'base64' && envelope['data'].is_a?(String)
+
+          envelope['data']
         end
 
         # Builds a timeout `Failure(ErrorResponse)` for an unanswered durable reply.

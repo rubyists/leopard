@@ -106,7 +106,7 @@ module Rubyists
       #
       # @return [Integer, nil] Written KV revision, or `nil` when no reply was requested or headers were invalid.
       def write_success(wrapper, data, bucket: nil, ttl: nil)
-        envelope = { 'status' => 'ok', 'data' => data, 'headers' => reply_headers_for(wrapper) }
+        envelope = { 'status' => 'ok', 'headers' => reply_headers_for(wrapper) }.merge(data_fields(data))
         write_envelope(wrapper, envelope, bucket:, ttl:)
       end
 
@@ -136,8 +136,8 @@ module Rubyists
       def write_error(wrapper, code:, description:, data: nil, bucket: nil, ttl: nil) # rubocop:disable Metrics/ParameterLists
         envelope = {
           'status' => 'error', 'code' => code.to_s, 'description' => description.to_s,
-          'data' => data, 'headers' => reply_headers_for(wrapper)
-        }
+          'headers' => reply_headers_for(wrapper)
+        }.merge(data_fields(data))
         write_envelope(wrapper, envelope, bucket:, ttl:)
       end
 
@@ -198,9 +198,7 @@ module Rubyists
       # @param endpoint_bucket [String, nil] Endpoint-level default bucket.
       #
       # @return [String]
-      def resolve_bucket(wrapper, endpoint_bucket)
-        [wrapper.reply_bucket, endpoint_bucket, @default_bucket].find { |candidate| !blank?(candidate) }.to_s
-      end
+      def resolve_bucket(wrapper, endpoint_bucket) = [wrapper.reply_bucket, endpoint_bucket, @default_bucket].find { |c| !blank?(c) }.to_s
 
       # Resolves the bucket TTL in seconds when creating a missing reply bucket.
       #
@@ -208,9 +206,7 @@ module Rubyists
       # @param endpoint_ttl [Numeric, nil] Endpoint-level default TTL.
       #
       # @return [Numeric]
-      def resolve_ttl(wrapper, endpoint_ttl)
-        parse_positive_ttl(wrapper.reply_ttl) || parse_positive_ttl(endpoint_ttl) || @default_ttl
-      end
+      def resolve_ttl(wrapper, endpoint_ttl) = parse_positive_ttl(wrapper.reply_ttl) || parse_positive_ttl(endpoint_ttl) || @default_ttl
 
       # Parses a positive integer TTL (in seconds) from a string or numeric value.
       #
@@ -247,14 +243,26 @@ module Rubyists
         headers.reject { |name, _| INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.start_with?(prefix) } }
       end
 
+      # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.
+      #
+      # @param data [Object] Handler payload.
+      #
+      # @return [Hash]
+      def data_fields(data) = binary_string?(data) ? { 'data' => [data].pack('m0'), 'data_encoding' => 'base64' } : { 'data' => data }
+
+      # Reports whether `value` is a binary (`ASCII-8BIT` or invalid-UTF-8) string.
+      #
+      # @param value [Object] Candidate payload.
+      #
+      # @return [Boolean]
+      def binary_string?(value) = value.is_a?(String) && (value.encoding == Encoding::ASCII_8BIT || !value.valid_encoding?)
+
       # Reports whether a string-like value is nil or blank.
       #
       # @param value [Object] Candidate value.
       #
       # @return [Boolean]
-      def blank?(value)
-        value.nil? || value.to_s.strip.empty?
-      end
+      def blank?(value) = value.nil? || value.to_s.strip.empty?
     end
   end
 end

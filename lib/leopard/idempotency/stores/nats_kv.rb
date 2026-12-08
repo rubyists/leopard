@@ -168,19 +168,41 @@ module Rubyists
           # @return [Hash, nil] `{ value: Hash, token: Integer }` or `nil`.
           def fetch_entry(normalized_key)
             entry = kv_bucket.get(normalized_key)
-            { value: JSON.parse(entry.value), token: entry.revision }
+            { value: decode(entry.value), token: entry.revision }
           rescue NATS::KeyValue::KeyNotFoundError
             nil
           end
 
-          # Serializes a record hash as JSON.
+          # Serializes a record hash as JSON, Base64-encoding binary `ASCII-8BIT` result strings.
           #
           # @param value [Hash] Record payload.
           #
           # @return [String] JSON-encoded string.
           def encode(value)
-            JSON.generate(value)
+            return JSON.generate(value) unless value.is_a?(Hash) && binary_string?(value['result'])
+
+            JSON.generate(value.merge('result' => [value['result']].pack('m0'), 'result_encoding' => 'base64'))
           end
+
+          # Parses a JSON record and restores Base64-encoded binary `ASCII-8BIT` result strings.
+          #
+          # @param raw [String] Raw JSON string from KV.
+          #
+          # @return [Hash]
+          def decode(raw)
+            parsed = JSON.parse(raw)
+            return parsed unless parsed.is_a?(Hash) && parsed['result_encoding'] == 'base64' && parsed['result'].is_a?(String)
+
+            parsed.delete('result_encoding')
+            parsed.merge('result' => parsed['result'].unpack1('m0').b)
+          end
+
+          # Reports whether `value` is a binary (`ASCII-8BIT` or invalid-UTF-8) string.
+          #
+          # @param value [Object] Candidate value.
+          #
+          # @return [Boolean]
+          def binary_string?(value) = value.is_a?(String) && (value.encoding == Encoding::ASCII_8BIT || !value.valid_encoding?)
 
           # Validates that the configured bucket name matches NATS KV bucket rules.
           #
