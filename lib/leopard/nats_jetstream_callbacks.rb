@@ -76,7 +76,7 @@ module Rubyists
       # @return [void]
       def handle_failure(wrapper, result, endpoint, max_deliver)
         write_best_effort_reply(wrapper) do
-          next unless final_delivery?(wrapper, max_deliver)
+          next if result.failure == :in_progress || !final_delivery?(wrapper, max_deliver)
 
           @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
         end
