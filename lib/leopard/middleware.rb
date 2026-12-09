@@ -105,7 +105,7 @@ module Rubyists
         node = source
         while node
           classes << node.class
-          node = node.respond_to?(:app) ? node.app : nil
+          node = node.respond_to?(:app) ? node.app : (node.instance_variable_get(:@app) if node.instance_variable_defined?(:@app))
         end
         classes
       end

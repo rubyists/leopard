@@ -145,10 +145,10 @@ module Rubyists
         def start
           return if @jetstream_endpoints.empty?
 
+          extra = @extra_response_headers.empty? ? {} : { extra_response_headers: @extra_response_headers }
           @consumer = @consumer_class.new(
             jetstream: @client.jetstream, endpoints: @jetstream_endpoints,
-            logger: @logger, process_message: @process_message,
-            thread_factory: @thread_factory, extra_response_headers: @extra_response_headers
+            logger: @logger, process_message: @process_message, thread_factory: @thread_factory, **extra
           )
           @consumer.start
           @consumer

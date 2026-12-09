@@ -63,23 +63,22 @@ module Rubyists
       # @return [void]
       def stop
         @running = false
-        [threads, subscriptions].each { |list| list.each { |item| item.respond_to?(:join) ? item.join : item.unsubscribe } && list.clear }
+        threads.each(&:join)
+        subscriptions.each(&:unsubscribe)
+        threads.clear
+        subscriptions.clear
       end
 
       private
 
       # Builds the JetStream outcome callback builder with an optional durable KV reply store.
       #
-      # @param dependencies [Hash] Optional injected dependencies.
+      # @param deps [Hash] Optional injected dependencies.
       #
       # @return [NatsJetstreamCallbacks]
-      def build_callbacks(dependencies)
-        reply_store = dependencies.fetch(:reply_store) do
-          @jetstream && NatsJetstreamReplyStore.new(
-            jetstream: @jetstream, logger: @logger, extra_response_headers: dependencies.fetch(:extra_response_headers, []),
-          )
-        end
-        dependencies.fetch(:callback_builder, NatsJetstreamCallbacks).new(logger: @logger, reply_store:)
+      def build_callbacks(deps)
+        store = deps.fetch(:reply_store) { NatsJetstreamReplyStore.for_jetstream(@jetstream, @logger, deps[:extra_response_headers]) }
+        deps.fetch(:callback_builder, NatsJetstreamCallbacks).new(logger: @logger, reply_store: store)
       end
 
       # Starts a consumer loop for one endpoint using its bound consumer's `ack_wait` and `max_deliver`.

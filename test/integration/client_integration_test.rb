@@ -733,7 +733,47 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
     assert_equal [:ran, true], [Timeout.timeout(WAIT_TIMEOUT) { executions.pop }, executions.empty?]
   end
 
+  def test_jetstream_durable_reply_propagates_codec_declared_headers_through_use_stack
+    names = build_names
+    reply_bucket = "rep_#{names[:token]}"
+    @buckets.push(names[:bucket], reply_bucket)
+    res = run_jetstream_declared_header_call(names, reply_bucket)
+
+    assert_equal ['OrderV3', "\x08\x96\x01".b, nil, nil],
+      [res.headers['X-Custom-Schema'], res.data.b, res.headers['Authorization'], res.headers['Leopard-Tenant']]
+  end
+
   private
+
+  def run_jetstream_declared_header_call(names, reply_bucket)
+    create_stream(names)
+    boot_jetstream_declared_header_worker(names, reply_bucket)
+    hdrs = { 'Authorization' => 'Bearer ALICE', 'Leopard-Tenant' => 'tenant-A' }
+    new_client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "js-#{names[:token]}", reply: true, reply_bucket:).value!
+  end
+
+  def boot_jetstream_declared_header_worker(names, reply_bucket)
+    klass = register_typed_class(names[:service])
+    klass.transport :jetstream
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
+    klass.use duck_typed_custom_header_codec
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable], reply_bucket:) { |_| Dry::Monads::Success("\x08\x96\x01".b) }
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL)
+    @workers << worker
+  end
+
+  def duck_typed_custom_header_codec
+    Class.new do
+      def self.codec? = true
+      def self.response_headers = %w[X-Custom-Schema]
+      def initialize(app) = (@app = app)
+
+      def call(wrapper)
+        @app.call(wrapper).fmap { |b| wrapper.headers.merge!('X-Custom-Schema' => 'OrderV3', 'Leopard-Tenant' => 'leaked') && b }
+      end
+    end
+  end
 
   def run_typed_codec_replay_calls(names, executions)
     boot_typed_replay_worker(names, executions)

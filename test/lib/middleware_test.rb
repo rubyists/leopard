@@ -48,6 +48,7 @@ end
 
 class DuckTypedCodecMiddleware
   def self.codec? = true
+  def self.response_headers = %w[X-Duck-Schema]
   def initialize(app) = (@app = app)
   def call(env) = @app.call(env)
 end
@@ -140,13 +141,12 @@ class MiddlewarePrototypeTest < Minitest::Test
 
   def test_exact_response_header_allowlist_rejects_unlisted_leopard_headers_and_collects_codec_declarations
     mw = Rubyists::Leopard::Middleware
-    chain = SampleCodecMiddleware.new(->(e) { e }, media_type: 'application/x-beta', tag: 'beta')
-
+    chain = DuckTypedCodecMiddleware.new(SampleCodecMiddleware.new(->(e) { e }, media_type: 'application/x-beta', tag: 'beta'))
     flags = %w[Content-Type Leopard-Proto-Type Leopard-Tenant Leopard-Request-Id].map { |name| mw.safe_response_header?(name) }
 
     assert_equal [true, true, false, false], flags
-    assert_equal ['x-sample-schema'], mw.declared_response_headers([[SampleCodecMiddleware, [], nil]])
-    assert_equal ['x-sample-schema'], mw.declared_response_headers(chain)
+    assert_equal %w[x-duck-schema x-sample-schema], mw.declared_response_headers([[DuckTypedCodecMiddleware], [SampleCodecMiddleware]])
+    assert_equal %w[x-duck-schema x-sample-schema], mw.declared_response_headers(chain)
   end
 
   private

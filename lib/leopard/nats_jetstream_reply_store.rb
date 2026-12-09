@@ -81,6 +81,17 @@ module Rubyists
         VALID_BUCKET_RE.match?(bucket.to_s) && !str.empty? && !str.start_with?('.') && !str.end_with?('.') && VALID_KEY_RE.match?(str)
       end
 
+      # Builds a durable reply store when `jetstream` is present, returning `nil` otherwise.
+      #
+      # @param jetstream [Object, nil] Connected `NATS::JetStream` client.
+      # @param logger [#warn, #error] Logger for invalid reply header warnings.
+      # @param extra_response_headers [Array<String>, nil] Optional codec-declared extra allowlisted response headers.
+      #
+      # @return [NatsJetstreamReplyStore, nil]
+      def self.for_jetstream(jetstream, logger, extra_response_headers = nil)
+        new(jetstream:, logger:, extra_response_headers: Array(extra_response_headers)) if jetstream
+      end
+
       # Builds a durable JetStream reply store.
       #
       # @param jetstream [Object] Connected `NATS::JetStream` client.
