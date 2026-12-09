@@ -69,6 +69,16 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
       [res.data, res.data.encoding, res.headers['Content-Type']]
   end
 
+  def test_strips_lowercase_internal_headers_from_durable_reply_envelope
+    headers = {
+      'leopard-reply-key' => 'billing.charge.msg-2', 'leopard-reply-bucket' => 'custom_replies',
+      'leopard-notify-subject' => '_INBOX.leopard.c2.t2', 'nats-msg-id' => 'm2', 'Content-Type' => 'application/json'
+    }
+    @store.write_success(build_wrapper(headers), { ok: true })
+
+    assert_equal({ 'Content-Type' => 'application/json' }, JSON.parse(@puts.first[2])['headers'])
+  end
+
   private
 
   def build_wrapper(headers)

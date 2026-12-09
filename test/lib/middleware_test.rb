@@ -5,8 +5,8 @@ require 'rbconfig'
 require_relative '../helper'
 require Rubyists::Leopard.libroot / 'leopard/codec_middleware'
 require Rubyists::Leopard.libroot / 'leopard/idempotency_middleware'
-require Rubyists::Leopard.libroot / 'leopard/client/request'
-require Rubyists::Leopard.libroot / 'leopard/client/response'
+require Rubyists::Leopard.libroot / 'leopard/client'
+require Rubyists::Leopard.libroot / 'leopard/nats_api_server'
 require Rubyists::Leopard.libroot / 'leopard/message_wrapper'
 
 class HeaderInspectingMiddleware < Rubyists::Leopard::Middleware
@@ -125,7 +125,29 @@ class MiddlewarePrototypeTest < Minitest::Test
     assert_equal Failure(code: '400', description: 'malformed frame', terminal: true, data: { offset: 4 }), result
   end
 
+  def test_codec_registered_scans_server_and_client_use_stacks
+    server, client = build_non_codec_stacks
+
+    assert_equal [false, false], codec_stack_flags(server, client)
+
+    server.use(SampleCodecMiddleware, media_type: 'application/x-beta', tag: 'beta')
+    client.use(DuckTypedCodecMiddleware)
+
+    assert_equal [true, true], codec_stack_flags(server, client)
+  end
+
   private
+
+  def build_non_codec_stacks
+    server = Class.new { include Rubyists::Leopard::NatsApiServer }
+    server.use(Rubyists::Leopard::IdempotencyMiddleware)
+    server.use(PlainDuckMiddleware)
+    [server, Rubyists::Leopard::Client.new(client: Object.new).use(PlainDuckMiddleware)]
+  end
+
+  def codec_stack_flags(server, client)
+    [server.middleware, client.middleware].map { |stack| Rubyists::Leopard::Middleware.codec_registered?(stack) }
+  end
 
   def run_header_checks
     app = HeaderInspectingMiddleware.new(->(e) { Success(e.is_a?(Hash) ? e : e.headers) }, trace_id: 'new')

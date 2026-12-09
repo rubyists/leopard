@@ -726,9 +726,10 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
     executions = Queue.new
     names = build_names
     @buckets << names[:bucket]
-    pairs = run_typed_codec_replay_calls(names, executions)
+    first, second = run_typed_codec_replay_calls(names, executions)
 
-    assert_equal [['example.Timestamp', "\x08\x96\x01".b], ['example.Timestamp', "\x08\x96\x01".b]], pairs
+    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer ALICE', 't1'], first
+    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer BOB', 't2'], second
     assert_equal [:ran, true], [Timeout.timeout(WAIT_TIMEOUT) { executions.pop }, executions.empty?]
   end
 
@@ -736,10 +737,15 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
 
   def run_typed_codec_replay_calls(names, executions)
     boot_typed_replay_worker(names, executions)
-    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'example.Duration' }
     client = new_client
-    Array.new(2) { client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "rep-#{names[:token]}").value! }
-      .map { |res| [res.headers['Leopard-Proto-Type'], res.data.b] }
+    [['Bearer ALICE', 't1'], ['Bearer BOB', 't2']].map { |auth, trace| call_typed_replay(client, names, auth, trace) }
+  end
+
+  def call_typed_replay(client, names, auth, trace)
+    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'example.Duration',
+             'Authorization' => auth, 'traceparent' => trace }
+    res = client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "rep-#{names[:token]}").value!
+    [res.headers['Leopard-Proto-Type'], res.data.b, res.headers['Authorization'], res.headers['traceparent']]
   end
 
   def boot_typed_replay_worker(names, executions)

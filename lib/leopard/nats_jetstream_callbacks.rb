@@ -82,10 +82,13 @@ module Rubyists
 
           @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
         end
-        terminal ? term_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
+        terminal ? reject_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
       end
 
-      # Reports whether a failure payload explicitly marks a permanent, non-retryable rejection (`terminal: true`).
+      # Reports whether a failure payload explicitly marks a permanent, non-retryable rejection.
+      #
+      # Requires the boolean `true` (`terminal: true` or `'terminal' => true`); non-boolean values
+      # such as `'true'` are treated as retryable.
       #
       # @param failure [Object] Unwrapped failure payload.
       #
@@ -197,6 +200,18 @@ module Rubyists
       def nak_message(wrapper, result, endpoint)
         @logger.error 'Error processing message: ', result.failure
         endpoint.nak_delay ? wrapper.raw.nak(delay: endpoint.nak_delay) : wrapper.raw.nak
+      end
+
+      # Terminates a JetStream message after a permanent rejection (such as a `terminal: true` codec failure).
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param failure [Object] Unwrapped terminal failure payload.
+      #
+      # @return [void]
+      def reject_message(wrapper, failure)
+        log_method = @logger.respond_to?(:warn) ? :warn : :error
+        @logger.public_send(log_method, 'Terminating permanently rejected JetStream message: ', failure)
+        wrapper.raw.term
       end
 
       # Terminates a JetStream message after an unhandled exception.

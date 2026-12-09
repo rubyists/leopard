@@ -189,6 +189,18 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
     callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), rejection)
 
     assert_equal %i[write_failure term], events
+    assert_match(/Terminating permanently rejected JetStream message/, @logged.first.first)
+  end
+
+  def test_string_terminal_value_remains_retryable_via_nak
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    non_bool = Dry::Monads::Result::Failure.new(code: '400', description: 'bad frame', terminal: 'true')
+
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), non_bool)
+
+    assert_equal %i[nak], events
   end
 
   private

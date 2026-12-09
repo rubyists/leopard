@@ -2,6 +2,7 @@
 
 require 'json'
 require_relative 'errors'
+require_relative 'middleware'
 
 module Rubyists
   module Leopard
@@ -34,8 +35,8 @@ module Rubyists
       # Pattern for valid NATS KV keys (must not start or end with `.`).
       VALID_KEY_RE = %r{\A[-/_=.a-zA-Z0-9]+\z}
 
-      # Internal NATS and Leopard header prefixes stripped from durable reply envelopes.
-      INTERNAL_HEADER_PREFIXES = %w[Nats- Leopard-Reply- Leopard-Notify-].freeze
+      # Internal NATS and Leopard header prefixes stripped case-insensitively from durable reply envelopes.
+      INTERNAL_HEADER_PREFIXES = Middleware::INTERNAL_HEADER_PREFIXES
 
       @cache_mutex = Mutex.new
       @bucket_cache = ObjectSpace::WeakMap.new
@@ -240,7 +241,7 @@ module Rubyists
       # @return [Hash{String => String}]
       def reply_headers_for(wrapper)
         headers = wrapper.respond_to?(:headers) ? wrapper.headers.to_h : {}
-        headers.reject { |name, _| INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.start_with?(prefix) } }
+        headers.reject { |name, _| Middleware.internal_header?(name) }
       end
 
       # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.

@@ -32,6 +32,9 @@ module Rubyists
         'leopard-notify-subject' => 'Leopard-Notify-Subject',
       }.freeze
 
+      # Lowercase prefixes for per-request NATS and Leopard transport headers excluded from reply envelopes and caches.
+      INTERNAL_HEADER_PREFIXES = %w[nats- leopard-reply- leopard-notify-].freeze
+
       # @!attribute [r] app
       #
       #   @return [#call] Next application or middleware in the stack.
@@ -53,6 +56,22 @@ module Rubyists
       def self.codec_middleware?(middleware_class)
         middleware_class.respond_to?(:codec?) && middleware_class.codec? == true
       end
+
+      # Reports whether any entry in a server (`NatsApiServer.middleware`) or client (`Client#middleware`) stack is a codec.
+      #
+      # Accepts both registered stack entries (`[klass, ...]`) and bare middleware classes.
+      #
+      # @param stack [Array] Registered middleware entries or middleware classes.
+      #
+      # @return [Boolean]
+      def self.codec_registered?(stack) = Array(stack).any? { |entry| codec_middleware?(entry.is_a?(Array) ? entry.first : entry) }
+
+      # Reports case-insensitively whether `name` is an internal per-request NATS or Leopard transport header.
+      #
+      # @param name [String, Symbol] Header name to inspect.
+      #
+      # @return [Boolean]
+      def self.internal_header?(name) = INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.downcase.start_with?(prefix) }
 
       # Initializes a middleware wrapping `app` with optional positional hash and/or keyword options.
       #

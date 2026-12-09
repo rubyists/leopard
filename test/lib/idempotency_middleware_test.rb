@@ -134,7 +134,9 @@ class IdempotencyMiddlewareTest < Minitest::Test
   end
 
   def test_missing_key_policy_rejects_by_default_and_allows_passthrough
-    assert_predicate build_middleware { |_| Success(:ok) }.call(build_wrapper(msg_id: nil)), :failure?
+    result = build_middleware { |_| Success(:ok) }.call(build_wrapper(msg_id: nil))
+
+    assert_equal Failure(code: '400', error: 'missing idempotency key'), result
     assert_equal Success(:ok), build_middleware(on_missing_key: :passthrough) { |_| Success(:ok) }.call(build_wrapper(msg_id: nil))
   end
 
@@ -160,31 +162,35 @@ class IdempotencyMiddlewareTest < Minitest::Test
     assert_equal [1, [Success('once'), Success('once')]], [calls, results]
   end
 
-  def test_replay_restores_cached_codec_response_headers_while_preserving_retry_transport_headers
+  def test_replay_restores_only_changed_response_headers_without_leaking_caller_headers
     calls, r1, r2, w2 = run_codec_header_replay
+    cached_headers = @store.records['op-1'][:value]['headers']
 
     assert_equal [1, Success("\x08\x96\x01".b), Success("\x08\x96\x01".b)], [calls, r1, r2]
-    assert_equal ['google.protobuf.Timestamp', '_INBOX.podB.2'],
-      [w2.headers['Leopard-Proto-Type'], w2.headers['Leopard-Notify-Subject']]
+    assert_equal({ 'Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Codec-Reply' => 'v1' }, cached_headers)
+    assert_equal ['google.protobuf.Timestamp', 'v1', 'Bearer BOB', 't2', '_INBOX.podB.2'],
+      w2.headers.values_at('Leopard-Proto-Type', 'X-Codec-Reply', 'Authorization', 'traceparent', 'Leopard-Notify-Subject')
   end
 
   private
 
   def run_codec_header_replay
     calls = 0
-    w1, w2 = %w[_INBOX.podA.1 _INBOX.podB.2].map { |n| codec_wrapper('op-1', n) }
+    wrappers = [codec_wrapper('op-1', '_INBOX.podA.1', 'Bearer ALICE', 't1'), codec_wrapper('op-1', '_INBOX.podB.2', 'Bearer BOB', 't2')]
     app = build_middleware do |w|
       calls += 1
-      w.headers['Leopard-Proto-Type'] = 'google.protobuf.Timestamp'
+      w.headers.merge!('Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Codec-Reply' => 'v1')
       Success("\x08\x96\x01".b)
     end
-    r1, r2 = [w1, w2].map { |w| app.call(w) }
-    [calls, r1, r2, w2]
+    r1, r2 = wrappers.map { |w| app.call(w) }
+    [calls, r1, r2, wrappers.last]
   end
 
-  def codec_wrapper(msg_id, notify_subject)
-    hdrs = { 'Nats-Msg-Id' => msg_id, 'Leopard-Notify-Subject' => notify_subject,
-             'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'google.protobuf.Duration' }
+  def codec_wrapper(msg_id, notify_subject, auth, trace)
+    hdrs = {
+      'Nats-Msg-Id' => msg_id, 'Leopard-Notify-Subject' => notify_subject, 'Authorization' => auth, 'traceparent' => trace,
+      'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'google.protobuf.Duration'
+    }
     Struct.new(:msg_id, :data, :metadata, :raw, :headers).new(msg_id, '', nil, Object.new, hdrs)
   end
 end
