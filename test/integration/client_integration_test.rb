@@ -715,3 +715,65 @@ class ClientMiddlewareContractIntegrationTest < Minitest::Test
     end
   end
 end
+
+class ClientTypedCodecReplayIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_idempotency_outside_codec_replays_cached_response_schema_header_and_bytes
+    executions = Queue.new
+    names = build_names
+    @buckets << names[:bucket]
+    pairs = run_typed_codec_replay_calls(names, executions)
+
+    assert_equal [['example.Timestamp', "\x08\x96\x01".b], ['example.Timestamp', "\x08\x96\x01".b]], pairs
+    assert_equal [:ran, true], [Timeout.timeout(WAIT_TIMEOUT) { executions.pop }, executions.empty?]
+  end
+
+  private
+
+  def run_typed_codec_replay_calls(names, executions)
+    boot_typed_replay_worker(names, executions)
+    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'example.Duration' }
+    client = new_client
+    Array.new(2) { client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "rep-#{names[:token]}").value! }
+      .map { |res| [res.headers['Leopard-Proto-Type'], res.data.b] }
+  end
+
+  def boot_typed_replay_worker(names, executions)
+    klass = build_typed_replay_class(names, executions)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    @workers << worker
+  end
+
+  def build_typed_replay_class(names, executions)
+    klass = register_typed_class(names[:service])
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
+    klass.use typed_schema_codec_middleware
+    klass.endpoint(:events, subject: names[:subject]) { |_| (executions << :ran) && Dry::Monads::Success("\x08\x96\x01".b) }
+    klass
+  end
+
+  def register_typed_class(service_name)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(service_name, klass)
+    @service_classes << klass
+    klass
+  end
+
+  def typed_schema_codec_middleware
+    Class.new(Rubyists::Leopard::CodecMiddleware) do
+      def call(wrapper)
+        @app.call(wrapper).fmap do |bytes|
+          set_content_type(wrapper, 'application/x-protobuf')
+          set_header(wrapper, 'Leopard-Proto-Type', 'example.Timestamp')
+          bytes
+        end
+      end
+    end
+  end
+end

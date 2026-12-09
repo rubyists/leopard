@@ -17,6 +17,9 @@ module Rubyists
       # Supported policies when a message has no extractable idempotency key.
       MISSING_KEY_POLICIES = %i[reject passthrough].freeze
 
+      # Lowercase prefixes for per-request transport headers excluded from cached response headers.
+      INTERNAL_HEADER_PREFIXES = %w[nats- leopard-reply- leopard-notify-].freeze
+
       # Builds an idempotency middleware instance for Leopard's middleware stack.
       #
       # @param app [#call] Next application in the middleware stack.
@@ -135,12 +138,10 @@ module Rubyists
         js = @opts[:jetstream] || (raw.nc.jetstream if raw.respond_to?(:nc) && raw.nc.respond_to?(:jetstream))
         raise ConfigurationError, 'IdempotencyMiddleware requires a :store or JetStream-capable NATS connection' unless js
 
-        store_opts = {
-          bucket: @opts.fetch(:bucket, Idempotency::Stores::NatsKv::DEFAULT_BUCKET),
-          ttl: @opts.fetch(:ttl, Idempotency::Stores::NatsKv::DEFAULT_TTL),
-          bucket_options: @opts.fetch(:bucket_options, {}),
-        }
-        Idempotency::Stores::NatsKv.new(jetstream: js, **store_opts)
+        Idempotency::Stores::NatsKv.new(
+          jetstream: js, bucket: @opts.fetch(:bucket, Idempotency::Stores::NatsKv::DEFAULT_BUCKET),
+          ttl: @opts.fetch(:ttl, Idempotency::Stores::NatsKv::DEFAULT_TTL), bucket_options: @opts.fetch(:bucket_options, {})
+        )
       end
 
       # Handles a delivery whose key already exists in the idempotency store.
@@ -153,11 +154,22 @@ module Rubyists
       # @return [Dry::Monads::Result]
       def handle_existing(store, key, existing, wrapper)
         record = existing[:value]
-        return Success(record['result']) if record['status'] == 'completed'
+        return replay_completed(wrapper, record) if record['status'] == 'completed'
         return Failure(:in_progress) unless @clock.call >= record['expires_at'].to_f
 
         status, payload = store.takeover(key, in_progress_record, token: existing[:token])
         status == :claimed ? execute_owned(store, key, payload, wrapper) : Failure(:in_progress)
+      end
+
+      # Restores cached outgoing response headers onto `wrapper` and returns the cached `Success` result.
+      #
+      # @param wrapper [MessageWrapper] Wrapped inbound NATS message for the duplicate delivery.
+      # @param record [Hash] Completed idempotency store record.
+      #
+      # @return [Dry::Monads::Success]
+      def replay_completed(wrapper, record)
+        restore_response_headers(wrapper, record['headers'])
+        Success(record['result'])
       end
 
       # Runs the downstream handler under an owned claim; never releases the claim if `complete` fails.
@@ -169,9 +181,9 @@ module Rubyists
       #
       # @return [Dry::Monads::Result]
       def execute_owned(store, key, token, wrapper)
-        result = invoke_handler(store, key, token, wrapper)
-        result.is_a?(Dry::Monads::Success) ? store.complete(key, completed_record(result.value!), token:) : store.release(key, token:)
-        result
+        res = invoke_handler(store, key, token, wrapper)
+        res.is_a?(Dry::Monads::Success) ? store.complete(key, completed_record(res.value!, wrapper), token:) : store.release(key, token:)
+        res
       end
 
       # Calls downstream middleware/handler and releases the claim only if downstream raises.
@@ -194,24 +206,51 @@ module Rubyists
       # @param error [StandardError] Rescued exception.
       #
       # @return [Boolean]
-      def retryable_store_error?(error)
-        error.is_a?(Idempotency::StoreError) || (defined?(NATS::Error) && error.is_a?(NATS::Error))
-      end
+      def retryable_store_error?(error) = error.is_a?(Idempotency::StoreError) || (defined?(NATS::Error) && error.is_a?(NATS::Error))
 
       # Builds an `in_progress` claim payload with a lease expiration timestamp.
       #
       # @return [Hash]
-      def in_progress_record
-        now = @clock.call
-        { 'status' => 'in_progress', 'claimed_at' => now, 'expires_at' => now + @lease_ttl }
-      end
+      def in_progress_record = @clock.call.then { |t| { 'status' => 'in_progress', 'claimed_at' => t, 'expires_at' => t + @lease_ttl } }
 
-      # Builds a `completed` record payload carrying the handler result for optional replay.
+      # Builds a `completed` record payload carrying the handler result and non-internal response headers for replay.
       #
       # @param value [Object] Handler `Success` payload.
+      # @param wrapper [MessageWrapper] Wrapped inbound NATS message carrying outbound response headers.
       #
       # @return [Hash]
-      def completed_record(value) = { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value }
+      def completed_record(value, wrapper)
+        hdrs = response_headers_for(wrapper)
+        { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **(hdrs ? { 'headers' => hdrs } : {}) }
+      end
+
+      # Snapshots non-internal response headers from `wrapper` for caching alongside the result.
+      #
+      # @param wrapper [Object] Wrapped message.
+      #
+      # @return [Hash, nil]
+      def response_headers_for(wrapper) = headers_for(wrapper)&.reject { |name, _| internal_header?(name) }
+
+      # Restores cached response headers onto `wrapper` without disturbing per-request transport/reply headers.
+      #
+      # @param wrapper [Object] Wrapped message for the replayed delivery.
+      # @param cached_headers [Hash, nil] Cached non-internal response headers.
+      #
+      # @return [void]
+      def restore_response_headers(wrapper, cached_headers)
+        hdrs = headers_for(wrapper)
+        return unless hdrs && cached_headers.is_a?(Hash)
+
+        hdrs.delete_if { |name, _| !internal_header?(name) }
+        cached_headers.each { |k, v| set_header(hdrs, k, v) }
+      end
+
+      # Reports whether `name` is a per-request NATS or Leopard transport header excluded from cached replies.
+      #
+      # @param name [String, Symbol] Header name.
+      #
+      # @return [Boolean]
+      def internal_header?(name) = INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.downcase.start_with?(prefix) }
 
       # Validates the configured missing-key policy.
       #
@@ -221,9 +260,7 @@ module Rubyists
       # @raise [ConfigurationError] If the policy is unsupported.
       def validate_missing_key_policy!(policy)
         sym = policy.respond_to?(:to_sym) ? policy.to_sym : nil
-        return sym if MISSING_KEY_POLICIES.include?(sym)
-
-        raise ConfigurationError, "Invalid on_missing_key policy: #{policy.inspect}"
+        MISSING_KEY_POLICIES.include?(sym) ? sym : raise(ConfigurationError, "Invalid on_missing_key policy: #{policy.inspect}")
       end
 
       # Validates the configured lease TTL.

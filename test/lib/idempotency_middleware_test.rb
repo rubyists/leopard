@@ -159,6 +159,34 @@ class IdempotencyMiddlewareTest < Minitest::Test
 
     assert_equal [1, [Success('once'), Success('once')]], [calls, results]
   end
+
+  def test_replay_restores_cached_codec_response_headers_while_preserving_retry_transport_headers
+    calls, r1, r2, w2 = run_codec_header_replay
+
+    assert_equal [1, Success("\x08\x96\x01".b), Success("\x08\x96\x01".b)], [calls, r1, r2]
+    assert_equal ['google.protobuf.Timestamp', '_INBOX.podB.2'],
+      [w2.headers['Leopard-Proto-Type'], w2.headers['Leopard-Notify-Subject']]
+  end
+
+  private
+
+  def run_codec_header_replay
+    calls = 0
+    w1, w2 = %w[_INBOX.podA.1 _INBOX.podB.2].map { |n| codec_wrapper('op-1', n) }
+    app = build_middleware do |w|
+      calls += 1
+      w.headers['Leopard-Proto-Type'] = 'google.protobuf.Timestamp'
+      Success("\x08\x96\x01".b)
+    end
+    r1, r2 = [w1, w2].map { |w| app.call(w) }
+    [calls, r1, r2, w2]
+  end
+
+  def codec_wrapper(msg_id, notify_subject)
+    hdrs = { 'Nats-Msg-Id' => msg_id, 'Leopard-Notify-Subject' => notify_subject,
+             'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'google.protobuf.Duration' }
+    Struct.new(:msg_id, :data, :metadata, :raw, :headers).new(msg_id, '', nil, Object.new, hdrs)
+  end
 end
 
 class IdempotencyMiddlewareResilienceTest < Minitest::Test
