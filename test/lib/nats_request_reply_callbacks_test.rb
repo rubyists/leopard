@@ -52,4 +52,16 @@ class NatsRequestReplyCallbacksTest < Minitest::Test
 
     wrapper.verify
   end
+
+  def test_hash_failure_normalizes_error_and_description_for_service_error_wrapper
+    wrapper = Minitest::Mock.new
+    failure = { code: '400', error: 'malformed frame', terminal: true }
+    wrapper.expect(:respond_with_error, nil, [{ code: '400', description: 'malformed frame', data: '' }])
+    @logger.expect(:error, nil, ['Error processing message: ', failure])
+
+    @callbacks[:on_failure].call(wrapper, Dry::Monads::Result::Failure.new(failure))
+
+    wrapper.verify
+    @logger.verify
+  end
 end

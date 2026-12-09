@@ -66,7 +66,8 @@ module Rubyists
         ack_message(wrapper, endpoint)
       end
 
-      # Writes a durable error reply only when retries are exhausted, then negatively acknowledges.
+      # Handles a failed result: terminal failures write any durable reply immediately and call `term`;
+      # retryable failures write a durable reply only when retries are exhausted, then call `nak`.
       #
       # @param wrapper [MessageWrapper] Wrapped JetStream message.
       # @param result [Dry::Monads::Failure] Failed handler result.
@@ -75,12 +76,22 @@ module Rubyists
       #
       # @return [void]
       def handle_failure(wrapper, result, endpoint, max_deliver)
+        terminal = terminal_failure?(result.failure)
         write_best_effort_reply(wrapper) do
-          next if result.failure == :in_progress || !final_delivery?(wrapper, max_deliver)
+          next if result.failure == :in_progress || (!terminal && !final_delivery?(wrapper, max_deliver))
 
           @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
         end
-        nak_message(wrapper, result, endpoint)
+        terminal ? term_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
+      end
+
+      # Reports whether a failure payload explicitly marks a permanent, non-retryable rejection (`terminal: true`).
+      #
+      # @param failure [Object] Unwrapped failure payload.
+      #
+      # @return [Boolean]
+      def terminal_failure?(failure)
+        failure.is_a?(Hash) && (failure[:terminal] == true || failure['terminal'] == true)
       end
 
       # Writes a durable error reply (best-effort) before terminating the message.

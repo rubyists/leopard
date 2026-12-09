@@ -90,8 +90,11 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
 
   it 'exposes Nats-Msg-Id via msg_id' do
     id_msg = FakeMsg.new('{"foo":1}', { 'Nats-Msg-Id' => 'order-123' })
+    lower_msg = FakeMsg.new('{"foo":1}', { 'nats-msg-id' => 'order-456', 'leopard-reply-key' => 'k1' })
+    lower_wrapper = Rubyists::Leopard::MessageWrapper.new(lower_msg)
 
     assert_equal 'order-123', Rubyists::Leopard::MessageWrapper.new(id_msg).msg_id
+    assert_equal %w[order-456 k1], [lower_wrapper.msg_id, lower_wrapper.reply_key]
     assert_nil wrapper.msg_id
   end
 

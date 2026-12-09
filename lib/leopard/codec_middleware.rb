@@ -36,6 +36,22 @@ module Rubyists
       #
       # @return [String, nil]
       def set_content_type(env, value) = set_header(env, CONTENT_TYPE_HEADER, value)
+
+      # Builds a permanent (non-retryable) rejection `Failure` for malformed or unparseable frames.
+      #
+      # On Service API this returns the given error code and description; on JetStream it writes any
+      # requested durable error reply immediately and calls `term` instead of retrying via `nak`.
+      #
+      # @param description [String] Human-readable rejection reason.
+      # @param code [String, Integer] Error code (defaults to `'400'`).
+      # @param data [Object, nil] Optional structured error payload.
+      #
+      # @return [Dry::Monads::Failure]
+      def reject(description, code: '400', data: nil)
+        payload = { code: code.to_s, description: description.to_s, terminal: true }
+        payload[:data] = data unless data.nil?
+        Failure(payload)
+      end
     end
   end
 end

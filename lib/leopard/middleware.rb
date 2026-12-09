@@ -15,6 +15,23 @@ module Rubyists
     class Middleware
       include Dry::Monads[:result]
 
+      # Canonical spellings preserved by {#set_header} for case-sensitive NATS and Leopard wire headers.
+      CANONICAL_HEADERS = {
+        'nats-msg-id' => 'Nats-Msg-Id',
+        'nats-expected-stream' => 'Nats-Expected-Stream',
+        'nats-expected-last-msg-id' => 'Nats-Expected-Last-Msg-Id',
+        'nats-expected-last-sequence' => 'Nats-Expected-Last-Sequence',
+        'nats-expected-last-subject-sequence' => 'Nats-Expected-Last-Subject-Sequence',
+        'nats-rollup' => 'Nats-Rollup',
+        'nats-ttl' => 'Nats-TTL',
+        'nats-service-error' => 'Nats-Service-Error',
+        'nats-service-error-code' => 'Nats-Service-Error-Code',
+        'leopard-reply-key' => 'Leopard-Reply-Key',
+        'leopard-reply-bucket' => 'Leopard-Reply-Bucket',
+        'leopard-reply-ttl' => 'Leopard-Reply-TTL',
+        'leopard-notify-subject' => 'Leopard-Notify-Subject',
+      }.freeze
+
       # @!attribute [r] app
       #
       #   @return [#call] Next application or middleware in the stack.
@@ -81,10 +98,11 @@ module Rubyists
         pair&.last
       end
 
-      # Sets a header on `env.headers` (or a `Hash`), replacing any existing case-variant key.
+      # Sets a header on `env.headers` (or a `Hash`), replacing any existing case-variant key while
+      # preserving canonical casing for NATS and Leopard transport headers (`CANONICAL_HEADERS`).
       #
       # @param env [Object] Object responding to `#headers`, or a `Hash`.
-      # @param name [String, Symbol] Canonical header name to write.
+      # @param name [String, Symbol] Header name to write.
       # @param value [Object] Header value to store.
       #
       # @return [Object, nil] Written value, or `nil` if `env` has no mutable headers hash.
@@ -93,7 +111,17 @@ module Rubyists
         return nil unless hdrs
 
         delete_header(hdrs, name)
-        hdrs[name.to_s] = value
+        hdrs[canonical_header_name(name)] = value
+      end
+
+      # Returns the canonical NATS/Leopard spelling for known transport headers, or `name.to_s`.
+      #
+      # @param name [String, Symbol] Candidate header name.
+      #
+      # @return [String]
+      def canonical_header_name(name)
+        raw = name.to_s
+        CANONICAL_HEADERS[raw.downcase] || raw
       end
 
       # Removes any case-variant of `name` from `env.headers` (or a `Hash`).

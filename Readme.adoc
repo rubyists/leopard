@@ -227,11 +227,14 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
 
 * `Rubyists::Leopard::Middleware`: includes `Dry::Monads[:result]`, stores `@app` and `@options`
   via `initialize(app, options = {}, **kwargs)`, exposes `.codec?` (`false`), and provides
-  case-insensitive `header(env, name)`, `set_header(env, name, value)`, and `delete_header(env, name)`
+  case-insensitive `header(env, name)`, `set_header(env, name, value)` (preserving canonical wire
+  casing for NATS and Leopard transport headers like `Nats-Msg-Id`), and `delete_header(env, name)`
   helpers across `MessageWrapper`, `Client::Request`, `Client::Response`, and plain hashes
 * `Rubyists::Leopard::CodecMiddleware < Rubyists::Leopard::Middleware`: marks wire codec
   middlewares (`.codec? == true`, such as Protobuf, JSON, or MsgPack codecs) and adds
-  `content_type(env)` / `set_content_type(env, value)` helpers; multiple codecs may coexist on a
+  `content_type(env)`, `set_content_type(env, value)`, and `reject(description, code: '400', data: nil)`
+  helpers (`terminal: true` failures immediately return `400` on Service API and write durable
+  replies + `term` on JetStream rather than retrying via `nak`); multiple codecs may coexist on a
   stack by handling only matching frames and passing non-matching frames through
 
 [source,ruby]

@@ -180,6 +180,17 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
     assert_equal %i[write_error term], events
   end
 
+  def test_terminal_failure_writes_reply_immediately_and_terms_even_with_unlimited_deliveries
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    rejection = Dry::Monads::Result::Failure.new(code: '400', description: 'bad frame', terminal: true)
+
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), rejection)
+
+    assert_equal %i[write_failure term], events
+  end
+
   private
 
   def meta_wrapper(raw, num_delivered)

@@ -62,37 +62,27 @@ module Rubyists
       # Returns the NATS deduplication message ID (`Nats-Msg-Id` header), when present.
       #
       # @return [String, nil] The message ID header value, or `nil` when absent.
-      def msg_id
-        headers[MSG_ID_HEADER]
-      end
+      def msg_id = header_value(MSG_ID_HEADER)
 
       # Returns the durable JetStream reply KV key (`Leopard-Reply-Key` header), when present.
       #
       # @return [String, nil]
-      def reply_key
-        headers[REPLY_KEY_HEADER]
-      end
+      def reply_key = header_value(REPLY_KEY_HEADER)
 
       # Returns the durable JetStream reply KV bucket override (`Leopard-Reply-Bucket` header), when present.
       #
       # @return [String, nil]
-      def reply_bucket
-        headers[REPLY_BUCKET_HEADER]
-      end
+      def reply_bucket = header_value(REPLY_BUCKET_HEADER)
 
       # Returns the durable JetStream reply TTL hint (`Leopard-Reply-TTL` header), when present.
       #
       # @return [String, nil]
-      def reply_ttl
-        headers[REPLY_TTL_HEADER]
-      end
+      def reply_ttl = header_value(REPLY_TTL_HEADER)
 
       # Returns the caller's core-NATS notification subject (`Leopard-Notify-Subject` header), when present.
       #
       # @return [String, nil]
-      def notify_subject
-        headers[NOTIFY_SUBJECT_HEADER]
-      end
+      def notify_subject = header_value(NOTIFY_SUBJECT_HEADER)
 
       # Returns JetStream delivery metadata for JetStream messages, or `nil` for non-JetStream messages.
       #
@@ -136,6 +126,17 @@ module Rubyists
         return true if defined?(NATS::JetStream::Error::NotJSMessage) && error.is_a?(NATS::JetStream::Error::NotJSMessage)
 
         error.is_a?(NameError) && error.name == :NotJSMessage
+      end
+
+      # Reads a header value by exact name with a case-insensitive fallback.
+      #
+      # @param name [String] Canonical header name.
+      #
+      # @return [String, nil]
+      def header_value(name)
+        return headers[name] if headers.key?(name)
+
+        headers.find { |k, _| k.to_s.casecmp?(name) }&.last
       end
 
       # Reports whether `headers` indicates JSON (or omits `Content-Type`, defaulting to JSON).

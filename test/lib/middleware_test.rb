@@ -20,12 +20,27 @@ end
 
 class SampleCodecMiddleware < Rubyists::Leopard::CodecMiddleware
   def call(env)
-    media = options[:media_type]
-    return @app.call(env) unless content_type(env)&.include?(media)
+    return @app.call(env) unless content_type(env)&.include?(options[:media_type])
+    return reject('malformed frame', data: { offset: 4 }) if env.raw.data == 'BAD'
 
-    set_content_type(env, media)
+    decode_and_encode(env)
+  end
+
+  private
+
+  def decode_and_encode(env)
+    set_content_type(env, options[:media_type])
     env.data = "#{options[:tag]}:#{env.raw.data}" if env.respond_to?(:data=)
     @app.call(env).fmap { |out| "#{options[:tag]}_out:#{out}" }
+  end
+end
+
+class TransportHeaderRewriterMiddleware < Rubyists::Leopard::Middleware
+  def call(env)
+    set_header(env, 'nats-msg-id', header(env, 'Nats-Msg-Id') || 'ord-1')
+    set_header(env, 'nats-expected-stream', 'ORDERS')
+    set_header(env, 'leopard-reply-key', 'orders.charge.ord-1')
+    @app.call(env)
   end
 end
 
@@ -89,6 +104,25 @@ class MiddlewarePrototypeTest < Minitest::Test
 
     assert_predicate status, :success?
     assert_equal 'false,true', output
+  end
+
+  def test_set_header_preserves_canonical_casing_for_transport_headers
+    raw = Struct.new(:data, :header).new('{}', { 'Nats-Msg-Id' => 'ord-42' })
+    wrapper = Rubyists::Leopard::MessageWrapper.new(raw)
+    TransportHeaderRewriterMiddleware.new(->(w) { Success(w) }).call(wrapper)
+
+    assert_equal 'ord-42', wrapper.msg_id
+    assert_equal({ 'Nats-Msg-Id' => 'ord-42', 'Nats-Expected-Stream' => 'ORDERS',
+                   'Leopard-Reply-Key' => 'orders.charge.ord-1' }, wrapper.headers)
+  end
+
+  def test_codec_reject_returns_terminal_structured_failure
+    raw = Struct.new(:data, :header).new('BAD', { 'Content-Type' => 'application/x-beta' })
+    codec = SampleCodecMiddleware.new(->(_) { flunk 'handler must not run' }, media_type: 'application/x-beta', tag: 'beta')
+
+    result = codec.call(Rubyists::Leopard::MessageWrapper.new(raw))
+
+    assert_equal Failure(code: '400', description: 'malformed frame', terminal: true, data: { offset: 4 }), result
   end
 
   private
