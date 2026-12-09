@@ -170,7 +170,7 @@ class LeopardClientResilienceTest < Minitest::Test
 
   def test_pre_publish_kv_failure_returns_failure_and_never_publishes
     published = false
-    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::Timeout, 'kv timeout' } }
+    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::IO::NoRespondersError, 'kv down' } }
     js = Object.new
     js.define_singleton_method(:key_value) { |_| kv }
     js.define_singleton_method(:publish) { |*, **| (published = true) && raise('must not publish') }
@@ -178,7 +178,18 @@ class LeopardClientResilienceTest < Minitest::Test
 
     result = client.call('orders.charge', { amount: 10 }, msg_id: 'ord-1', reply: true)
 
-    assert_equal [false, :timeout], [published, result.failure.code]
+    assert_equal [false, :transport_error], [published, result.failure.code]
+  end
+
+  def test_auto_probe_no_responders_retries_and_returns_transport_error
+    probes = 0
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) && raise(NATS::IO::NoRespondersError, 'js down') }
+    client = Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), retries: 1, retry_delay: 0, logger: @logger)
+
+    result = client.call('orders.created', { id: 1 })
+
+    assert_equal [:transport_error, 2], [result.failure.code, probes]
   end
 
   def test_migration_fallback_runs_middleware_once_without_double_encoding

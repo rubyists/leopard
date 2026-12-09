@@ -205,8 +205,8 @@ module Rubyists
 
         # Maps non-retryable NATS dispatch exceptions to a terminal `Failure(ErrorResponse)`, or returns `nil` if retryable.
         #
-        # `NoRespondersError` is only terminal after transport resolution (`request.transport != :auto`); during `:auto`
-        # JetStream probing it indicates JetStream unavailability and stays retryable.
+        # `NoRespondersError` is only terminal on `:service_api` calls; during `:auto` JetStream probing or `:jetstream`
+        # KV/API operations it indicates JetStream unavailability and stays retryable as `:transport_error`.
         #
         # @param request [Request] Outbound request.
         # @param error [NATS::Error] Rescued NATS exception.
@@ -215,7 +215,7 @@ module Rubyists
         def terminal_dispatch_failure(request, error)
           case error
           when NATS::IO::NoRespondersError
-            failure_response(request, code: :no_responders, description: error.message, raw: error) unless request.transport == :auto
+            failure_response(request, code: :no_responders, description: error.message, raw: error) if request.transport == :service_api
           when NATS::JetStream::Error::NoStreamResponse
             failure_response(request, code: :no_stream_response, description: error.message, raw: error)
           when NATS::JetStream::Error::APIError
