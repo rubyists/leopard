@@ -68,4 +68,25 @@ class NatsKvStoreTest < Minitest::Test
     assert_equal [:conflict, { value: { 'status' => 'in_progress' }, token: 12 }],
       store.takeover('order-1', { 'status' => 'in_progress' }, token: 11)
   end
+
+  def test_complete_and_claim_round_trip_binary_ascii_8bit_result
+    binary = "\x08\xFF\x00\xFE".b
+    store = Store.new(kv_bucket: build_memory_kv)
+    store.complete('bin-1', { 'status' => 'completed', 'result' => binary }, token: 1)
+    status, existing = store.claim('bin-1', { 'status' => 'in_progress' })
+    res = existing[:value]['result']
+
+    assert_equal [:exists, binary, Encoding::ASCII_8BIT], [status, res, res.encoding]
+  end
+
+  private
+
+  def build_memory_kv
+    stored = {}
+    Object.new.tap do |kv|
+      kv.define_singleton_method(:update) { |key, val, last:| (stored[key] = [val, last + 1]) && (last + 1) }
+      kv.define_singleton_method(:create) { |*, **| raise NATS::KeyValue::KeyWrongLastSequenceError, 'exists' }
+      kv.define_singleton_method(:get) { |key| Struct.new(:value, :revision).new(*stored[key]) }
+    end
+  end
 end

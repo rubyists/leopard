@@ -85,6 +85,9 @@ module Rubyists
 
       # Resolves the key namespace so independent listeners sharing the default bucket never collide.
       #
+      # Pass an explicit shared `namespace:` on both listeners during a versioned Service API (`v1`) to
+      # JetStream (`v2`) migration if retries of the same operation ID may cross versions.
+      #
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [String, nil] Namespace prefix, or `nil` when unavailable.
@@ -112,18 +115,14 @@ module Rubyists
       # @param value [Object] Candidate string.
       #
       # @return [Boolean]
-      def blank?(value)
-        value.nil? || value.to_s.strip.empty?
-      end
+      def blank?(value) = value.nil? || value.to_s.strip.empty?
 
       # Applies the configured missing-key policy.
       #
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [Dry::Monads::Result]
-      def handle_missing_key(wrapper)
-        @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(error: 'missing idempotency key')
-      end
+      def handle_missing_key(wrapper) = @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(error: 'missing idempotency key')
 
       # Returns the configured store or builds a default {Idempotency::Stores::NatsKv} from the message's client.
       #
@@ -214,9 +213,7 @@ module Rubyists
       # @param value [Object] Handler `Success` payload.
       #
       # @return [Hash]
-      def completed_record(value)
-        { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value }
-      end
+      def completed_record(value) = { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value }
 
       # Validates the configured missing-key policy.
       #

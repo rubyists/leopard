@@ -261,12 +261,13 @@ module Rubyists
         # Use a middleware class for processing messages.
         #
         # @param klass [Class] The middleware class to use.
-        # @param args [Array] Optional arguments to pass to the middleware class.
+        # @param args [Array] Optional positional arguments to pass to the middleware class.
+        # @param kwargs [Hash] Optional keyword arguments to pass to the middleware class.
         # @param block [Proc] Optional block to pass to the middleware class.
         #
         # @return [void]
-        def use(klass, *args, &block)
-          middleware << [klass, args, block]
+        def use(klass, *args, **kwargs, &block)
+          middleware << [klass, args, kwargs, block]
         end
 
         private

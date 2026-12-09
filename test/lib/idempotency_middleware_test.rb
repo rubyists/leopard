@@ -62,8 +62,8 @@ module IdempotencyMiddlewareTestHelpers
     Rubyists::Leopard::IdempotencyMiddleware.new(handler, store: @store, clock: @clock, **)
   end
 
-  def build_wrapper(msg_id:, data: 'payload', metadata: nil)
-    Struct.new(:msg_id, :data, :metadata, :raw).new(msg_id, data, metadata, Object.new)
+  def build_wrapper(msg_id:, data: 'payload', metadata: nil, raw: Object.new)
+    Struct.new(:msg_id, :data, :metadata, :raw).new(msg_id, data, metadata, raw)
   end
 
   def build_processor_with_store(store)
@@ -147,6 +147,17 @@ class IdempotencyMiddlewareTest < Minitest::Test
   def test_validates_configuration_options
     assert_raises(Rubyists::Leopard::ConfigurationError) { build_middleware(on_missing_key: :bad) { :ok } }
     assert_raises(Rubyists::Leopard::ConfigurationError) { build_middleware(lease_ttl: 0) { :ok } }
+  end
+
+  def test_explicit_shared_namespace_deduplicates_service_api_and_jetstream_deliveries
+    calls = 0
+    raw = Struct.new(:subject).new('orders.charge')
+    app = build_middleware(namespace: 'orders.charge') { |_| (calls += 1) && Success('once') }
+    meta = Struct.new(:consumer).new('orders-charge-worker')
+
+    results = [nil, meta].map { |m| app.call(build_wrapper(msg_id: 'cut-1', metadata: m, raw:)) }
+
+    assert_equal [1, [Success('once'), Success('once')]], [calls, results]
   end
 end
 

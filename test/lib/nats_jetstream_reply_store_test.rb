@@ -59,6 +59,16 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
     assert_equal 2, @warnings.size
   end
 
+  def test_round_trips_binary_ascii_8bit_payloads_via_base64_envelope
+    require Rubyists::Leopard.libroot / 'leopard/client/reply_codec'
+    binary = "\x08\x96\x01\xFF\x00".b
+    @store.write_success(build_wrapper('Leopard-Reply-Key' => 'orders.bin.m1', 'Content-Type' => 'application/x-protobuf'), binary)
+    res = Rubyists::Leopard::Client::ReplyCodec.decode_payload(@puts.first[2], subject: 'orders.bin', msg_id: 'm1', raw: nil).value!
+
+    assert_equal [binary, Encoding::ASCII_8BIT, 'application/x-protobuf'],
+      [res.data, res.data.encoding, res.headers['Content-Type']]
+  end
+
   private
 
   def build_wrapper(headers)

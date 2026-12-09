@@ -202,9 +202,30 @@ describe 'Rubyists::Leopard::NatsApiServer' do # rubocop:disable Metrics/BlockLe
 
   it 'adds middleware' do
     blk = proc {}
-    @klass.use(String, 1, &blk)
+    @klass.use(String, 1, foo: :bar, &blk)
 
-    assert_equal [[String, [1], blk]], @klass.middleware
+    assert_equal [[String, [1], { foo: :bar }, blk]], @klass.middleware
+  end
+
+  it 'forwards keyword arguments to server middleware initializers' do
+    seen = []
+    kw_mw = Class.new do
+      def initialize(app, tag:, sink:)
+        @app = app
+        @tag = tag
+        @sink = sink
+      end
+
+      def call(wrapper) = (@sink << @tag) && @app.call(wrapper)
+    end
+    @klass.use kw_mw, tag: :proto, sink: seen
+    processor = Rubyists::Leopard::MessageProcessor.new(
+      wrapper_factory: ->(raw) { raw }, middleware: -> { @klass.middleware },
+      execute_handler: ->(_msg, blk) { blk.call }, logger: @logger
+    )
+    processor.process(:raw, proc { Dry::Monads::Success(:ok) }, callback_set)
+
+    assert_equal [:proto], seen
   end
 
   it 'dispatches through middleware in reverse order' do # rubocop:disable Metrics/BlockLength

@@ -24,22 +24,39 @@ module Rubyists
       # @!attribute [r] raw
       #
       # @return [NATS::Message] The original NATS message.
+      attr_reader :raw
       #
-      # @!attribute [r] data
-      #
-      # @return [Object] The parsed data from the NATS message.
-      attr_reader :raw, :data
-      #
-      # @!attribute [w] headers
+      # @!attribute [rw] headers
       #
       # @return [Hash] The headers from the NATS message.
       attr_accessor :headers
 
       # @param nats_msg [NATS::Message] The NATS message to wrap.
       def initialize(nats_msg)
-        @raw     = nats_msg
-        @data    = parse_data(nats_msg.data)
-        @headers = nats_msg.header.to_h
+        @raw         = nats_msg
+        @headers     = nats_msg.header.to_h
+        @data_parsed = false
+        @data        = nil
+      end
+
+      # Returns the decoded message payload, lazily parsing JSON unless a non-JSON `Content-Type` is set.
+      #
+      # @return [Object] The parsed payload, middleware-assigned value, or raw bytes.
+      def data
+        return @data if @data_parsed
+
+        @data_parsed = true
+        @data = json_content_type? ? parse_data(@raw.data) : @raw.data
+      end
+
+      # Replaces the decoded message payload (used by codec middleware such as Protobuf decoders).
+      #
+      # @param value [Object] Decoded payload object.
+      #
+      # @return [Object]
+      def data=(value)
+        @data_parsed = true
+        @data = value
       end
 
       # Returns the NATS deduplication message ID (`Nats-Msg-Id` header), when present.
@@ -119,6 +136,14 @@ module Rubyists
         return true if defined?(NATS::JetStream::Error::NotJSMessage) && error.is_a?(NATS::JetStream::Error::NotJSMessage)
 
         error.is_a?(NameError) && error.name == :NotJSMessage
+      end
+
+      # Reports whether `headers` indicates JSON (or omits `Content-Type`, defaulting to JSON).
+      #
+      # @return [Boolean]
+      def json_content_type?
+        ct = headers.find { |k, _| k.to_s.casecmp?('content-type') }&.last.to_s.strip
+        ct.empty? || ct.downcase.include?('json')
       end
 
       # Parses the raw data from the NATS message.

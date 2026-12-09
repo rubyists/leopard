@@ -69,7 +69,23 @@ module Rubyists
       #
       # @return [#call] The composed middleware application.
       def app(handler, on_handler_error)
-        middleware.call.reverse_each.reduce(base_app(handler, on_handler_error)) do |current, (klass, args, blk)|
+        middleware.call.reverse_each.reduce(base_app(handler, on_handler_error)) do |current, entry|
+          instantiate_middleware(current, entry)
+        end
+      end
+
+      # Instantiates one middleware entry, supporting both 3-tuple and 4-tuple (`**kwargs`) registrations.
+      #
+      # @param current [#call] Downstream middleware/handler callable.
+      # @param entry [Array] Middleware tuple `[klass, args, blk]` or `[klass, args, kwargs, blk]`.
+      #
+      # @return [#call]
+      def instantiate_middleware(current, entry)
+        if entry.length == 4
+          klass, args, kwargs, blk = entry
+          kwargs.empty? ? klass.new(current, *args, &blk) : klass.new(current, *args, **kwargs, &blk)
+        else
+          klass, args, blk = entry
           klass.new(current, *args, &blk)
         end
       end

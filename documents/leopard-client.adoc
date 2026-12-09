@@ -1,0 +1,297 @@
+= Leopard Client with Subject-Derived Transport and Middleware (`leopard/client`)
+
+== Goal
+
+Provide a drop-in `Rubyists::Leopard::Client` that pairs symmetrically with
+`NatsApiServer` and `IdempotencyMiddleware` to complete full end-to-end
+exactly-once client and server messaging across both NATS Service API and
+durable JetStream transports.
+
+Callers invoke a subject with a payload and receive a `Dry::Monads::Result`
+(`Success(Response)` or `Failure(ErrorResponse)`). By default, the client
+automatically derives the transport (`:jetstream` vs `:service_api`) from the
+target subject, attaches a deterministic or generated `Nats-Msg-Id`, retries
+safely on transient errors, and runs a Rack-style middleware stack (for
+Protobuf encoding/decoding, tracing, auth headers, logging, etc.).
+
+== Core Design
+
+=== 1. Automatic Subject-Derived Transport (`transport: :auto`)
+
+* Default mode is `:auto`: on the first `#call` to a subject, the client checks
+  whether a JetStream stream captures that subject via
+  `jetstream.find_stream_name_by_subject(subject)`
+  ** Stream found -> selects `:jetstream` (`jetstream.publish` awaiting `PubAck`)
+  ** `NATS::JetStream::Error::NotFound` -> selects `:service_api` (`client.request`
+     awaiting reply)
+  ** JetStream outages (`ServiceUnavailable`, `NoRespondersError`, `Timeout`) ->
+     fail closed as retryable `:transport_error` and leave the subject uncached
+     rather than misrouting to `:service_api`
+* Clear resolution logging on first lookup:
+  ** Logs at `info` level with structured context (`subject:`, `transport:`,
+     `reason:`, e.g. `"captured by stream ORDERS"` or
+     `"no JetStream stream captures subject"`)
+* Persistent per-subject caching by default:
+  ** Once resolved on the first `#call` for a subject, the `subject -> transport`
+     mapping is cached in a thread-safe map for the lifetime of the client so
+     subsequent calls do zero stream checks and produce zero resolution log noise
+  ** Optional `resolution_ttl:` (default `nil` / infinite) and
+     `client.clear_transport_cache!` allow re-probing without restarting
+* Operational migration patterns (instead of mid-flight transport guesswork):
+  ** Prefer versioned subjects (e.g. `orders.v2.charge`, pinning retries to the
+     original subject or sharing an explicit `IdempotencyMiddleware` `namespace:`
+     across `v1` and `v2`), or use stop-then-start for in-place same-subject
+     cutovers followed by client deploy, short `resolution_ttl:`, or
+     `clear_transport_cache!` (see `documents/migrating-service_api-to-jetstream.adoc`)
+* Explicit escape hatch: callers may still pass `transport: :service_api` or
+  `transport: :jetstream` at client initialization or per call (e.g. on
+  non-JetStream brokers or when a wildcard audit stream overlaps a Service API
+  subject)
+
+=== 2. Unified `Success(Response)` and `Failure(ErrorResponse)` Return Contract
+
+Every call returns a `Dry::Monads::Result`:
+
+* `Success(Rubyists::Leopard::Client::Response)`:
+  ** `data` — decoded response payload (JSON-parsed Hash/Array or raw String on
+     `:service_api`; `{ stream:, seq:, duplicate:, msg_id: }` on `:jetstream`,
+     replaceable by middleware such as Protobuf decoders)
+  ** `headers` — response headers Hash (`{}` on `:jetstream`)
+  ** `raw` — original `NATS::Msg` (`:service_api`) or `NATS::JetStream::PubAck`
+     (`:jetstream`)
+  ** `transport` — resolved transport (`:service_api` or `:jetstream`)
+  ** `subject` — full resolved subject
+  ** `msg_id` — the `Nats-Msg-Id` sent on the request
+  ** `with(**attrs)` — returns a copy with updated fields (e.g. middleware
+     replacing `data` with a decoded Protobuf struct)
+* `Failure(Rubyists::Leopard::Client::ErrorResponse)`:
+  ** `code` — Service API `Nats-Service-Error-Code`, JetStream API error code,
+     `:timeout`, `:no_responders`, `:no_stream_response`,
+     `:duplicate_subject_mismatch`, `:duplicate_subject_unverified`,
+     `:not_found`, or `:transport_error`
+  ** `description` — human-readable error message (`Nats-Service-Error` header
+     or exception message)
+  ** `data` — parsed error payload when present
+  ** `headers` — response headers Hash
+  ** `raw` — original error `NATS::Msg` or rescued exception
+  ** `transport` — resolved transport
+  ** `subject` — full resolved subject
+  ** `msg_id` — the `Nats-Msg-Id` sent on the request
+
+=== 3. Exactly-Once Publish Discipline (`Nats-Msg-Id` + Retry Safety)
+
+* Every outbound call carries a `Nats-Msg-Id` header:
+  ** Uses caller-supplied `msg_id:` (or `headers['Nats-Msg-Id']`) when provided
+  ** Auto-generates `SecureRandom.uuid` once per logical call when omitted
+* Bounded retries (`retries: 0` default, configurable `retries:` and
+  `retry_delay:`) retry transient `NATS::Timeout` / connection errors using the
+  **exact same `Nats-Msg-Id`** so JetStream `duplicate_window` and server-side
+  `IdempotencyMiddleware` deduplicate retries safely
+* Supports optional JetStream publish expectations (`expected_stream:`,
+  `expected_last_msg_id:`, `expected_last_subject_sequence:`)
+* Guards against stream-scoped cross-subject `Nats-Msg-Id` collisions via
+  `Client::PubAckVerifier` (`:duplicate_subject_mismatch` when the retained
+  original message belongs to a different subject; `:duplicate_subject_unverified`
+  when a WorkQueue duplicate in a multi-subject stream has already been deleted)
+* Opt-in durable JetStream KV replies (`reply: true` / `reply: { bucket:, ttl:, key: }`):
+  persists replies at deterministic `<subject>.<msg_id>`, wakes callers via a
+  single per-client core-NATS inbox subscription (`_INBOX.leopard.<client_id>.*`),
+  short-circuits pre-publish from KV for explicit `msg_id:` calls, polls KV on
+  in-flight `PubAck.duplicate == true` retries, and supports stateless cross-pod
+  recovery via `client.fetch_reply(subject, msg_id)`
+
+=== 4. Client Middleware Stack (`use`)
+
+Rack-style middleware matching `NatsApiServer#use`, wrapping a mutable
+`Rubyists::Leopard::Client::Request` object on the way out and returning a
+`Dry::Monads::Result` (`Success(Response)` / `Failure(ErrorResponse)`) on the
+way back:
+
+[source,ruby]
+----
+class ProtobufClientMiddleware
+  def initialize(app, decoder:)
+    @app = app
+    @decoder = decoder
+  end
+
+  def call(request)
+    if request.payload.respond_to?(:to_proto)
+      request.payload = request.payload.to_proto
+      request.headers['Content-Type'] = 'application/x-protobuf'
+    end
+
+    result = @app.call(request)
+    return result unless result.success? && result.value!.headers['Content-Type'] == 'application/x-protobuf'
+
+    response = result.value!
+    Dry::Monads::Success(response.with(data: @decoder.call(response.raw.data)))
+  end
+end
+----
+
+`Client::Request` attributes exposed to middleware:
+
+* `subject` — resolved NATS subject
+* `payload` — outbound payload (encoded to JSON by the terminal adapter only
+  when not already a `String`)
+* `headers` — outbound headers Hash (already populated with default headers and
+  `Nats-Msg-Id`)
+* `transport` — resolved `:service_api` or `:jetstream`
+* `msg_id` — the `Nats-Msg-Id` string
+* `timeout` — per-call timeout in seconds
+* `options` — transport-specific options (e.g. JetStream publish expectations)
+
+Middleware can be registered via:
+
+* Block on `Client.new(...) { |c| c.use MyMiddleware, ... }`
+* Instance method `client.use MyMiddleware, ...`
+* Subclass DSL if a typed client class is preferred (optional, built on the
+  same middleware array)
+
+=== 5. Long-Running Connection Lifecycle, Reconnects & Subject Prefixing
+
+* Connection modes:
+  ** `Client.new(nats_url: 'nats://localhost:4222', nats_opts: {}, ...)` — owns
+     a long-running `NATS::Client` connection and closes it on `#close`
+  ** `Client.new(client: existing_nc, ...)` — borrows an existing `NATS::Client`
+     and does not close it on `#close`
+  ** `Client.connect(nats_url: ...) { |c| ... }` — block form that ensures
+     `#close`
+* Long-running reconnect resilience via `nats-pure`:
+  ** `nats-pure` handles background reconnects, ping/pong keepalive, server pool
+     failover, and post-fork re-establishment (`Process._fork`), *but* its
+     default `MAX_RECONNECT_ATTEMPTS` is only `10` (10 x 2s = 20s) before
+     closing permanently
+  ** For owned connections, `Leopard::Client` defaults `reconnect: true` and
+     `max_reconnect_attempts: -1` (unlimited reconnects, overridable via
+     `nats_opts:`) and wires `on_disconnect`, `on_reconnect`, `on_error`, and
+     `on_close` callbacks to the configured SemanticLogger
+* Subject prefixing:
+  ** `Client.new(prefix: 'billing', ...)` or `client.with_prefix('billing')`
+     prefixes calls (`client.call(:charge, payload)` -> `'billing.charge'`),
+     mirroring server `group` hierarchies without repeating prefixes (sharing
+     the same connection and transport cache)
+
+== Public Usage Example
+
+[source,ruby]
+----
+client = Rubyists::Leopard::Client.new(
+  nats_url: 'nats://localhost:4222',
+  prefix: 'billing',
+  retries: 2,
+  retry_delay: 0.1,
+) do |c|
+  c.use TracingClientMiddleware
+  c.use ProtobufClientMiddleware, decoder: method(:decode_proto)
+end
+
+# Transport derived automatically from whether a JetStream stream captures `billing.charge`
+case client.call(:charge, { account_id: 42, amount: 500 }, msg_id: 'charge-42-1')
+in Dry::Monads::Success(response)
+  puts "Handled via #{response.transport}: #{response.data.inspect}"
+in Dry::Monads::Failure(error)
+  warn "Failed (#{error.code}): #{error.description}"
+end
+----
+
+== Architecture & File Plan
+
+=== New Files
+
+* `lib/leopard/client/request.rb` — `Client::Request` struct
+* `lib/leopard/client/response.rb` — `Client::Response` and
+  `Client::ErrorResponse` structs
+* `lib/leopard/client/wire.rb` — wire serialization, `Content-Type`-aware
+  parsing, expectation header translation, and result builders
+* `lib/leopard/client/pub_ack_verifier.rb` — cross-subject JetStream duplicate
+  verification (`:duplicate_subject_mismatch` / `:duplicate_subject_unverified`)
+* `lib/leopard/client/reply_codec.rb` — collision-free `<subject>.<msg_id>` KV
+  key encoding and durable reply envelope decoding (including Base64 binary)
+* `lib/leopard/client/reply_watcher.rb` — core-NATS inbox wake-up, pre-publish
+  KV short-circuiting, duplicate polling, and stateless `#fetch`
+* `lib/leopard/client/transport_cache.rb` — thread-safe single-flight subject
+  cache with generation guards and optional TTL
+* `lib/leopard/client/transport_resolver.rb` — subject -> transport resolution
+  (fail-closed on JetStream outages)
+* `lib/leopard/client/dispatcher.rb` — Service API / JetStream terminal dispatch
+  and bounded retry loop
+* `lib/leopard/client.rb` — `Rubyists::Leopard::Client` (`call`, `fetch_reply`,
+  `use`, `with_prefix`, `clear_transport_cache!`, `close`, `.connect`)
+
+=== Modified Files
+
+* `lib/leopard.rb` — require `leopard/client`
+* `Readme.adoc` & `examples/client.rb` — document `Leopard::Client` with
+  subject-derived transport, middleware, and end-to-end exactly-once usage
+
+== Verification Plan
+
+=== Unit Tests
+
+* `test/lib/client/transport_resolver_test.rb`:
+  ** Derives `:jetstream` when `find_stream_name_by_subject` succeeds,
+     `:service_api` on `NotFound`, and fails closed (leaving the subject uncached)
+     when JetStream is unavailable
+  ** Logs the resolved transport and reason once on initial lookup
+  ** Caches subject -> transport persistently so subsequent calls do zero
+     stream checks, and supports invalidation, single-flight coalescing, and
+     optional `resolution_ttl:`
+* `test/lib/client_test.rb`:
+  ** Middleware executes in registration order on outbound `Request` and
+     unwinds on `Success(Response)` / `Failure(ErrorResponse)` (including
+     Protobuf-style binary payload encoding and response decoding)
+  ** Auto-generates and reuses `Nats-Msg-Id` across retries; respects explicit
+     `msg_id:`
+  ** Decodes `Nats-Service-Error` / `Nats-Service-Error-Code`,
+     `NoRespondersError`, and `NATS::Timeout` into `Failure(ErrorResponse)`
+  ** Serializes non-String payloads to JSON and leaves String/binary payloads
+     untouched
+  ** `with_prefix` composes subjects and shares the underlying connection
+  ** `#close` closes owned connections and leaves borrowed connections open
+
+=== Live Integration Tests (`test/integration/client_integration_test.rb`)
+
+. Auto-derives `:service_api` for a `NatsApiServer` endpoint and returns
+  `Success(Response)` with parsed JSON data and headers
+. Auto-derives `:jetstream` when a stream captures the subject and returns
+  `Success(Response)` with `PubAck` metadata (`stream`, `seq`, `duplicate`)
+. End-to-end exactly-once round-trip: `Leopard::Client` -> JetStream stream ->
+  `NatsApiServer` (`transport :jetstream`) + `IdempotencyMiddleware` (NATS KV)
+  processes duplicate `msg_id:` calls strictly once
+. Versioned migration deduplication: `v1` Service API and `v2` JetStream
+  listeners sharing an explicit `IdempotencyMiddleware` `namespace:` execute an
+  ambiguous cross-version retry strictly once, and stop-then-start cutover
+  transitions cleanly via `clear_transport_cache!`
+. Cross-subject `msg_id` reuse in a single wildcard stream fails fast with
+  `:duplicate_subject_mismatch` (while retained) or `:duplicate_subject_unverified`
+  (after WorkQueue ack/deletion)
+. Durable KV replies (`reply: true`), pre-publish KV short-circuiting, in-flight
+  pod-death recovery inside `duplicate_window`, and stateless `#fetch_reply`
+. Client middleware round-trip: binary/custom-header middleware encodes
+  outbound request and decodes inbound response end-to-end
+. Service API `Failure` from server surfaces as `Failure(ErrorResponse)` with
+  error code and description
+
+=== CI Checks
+
+* `mise exec -- bundle exec rake rubocop`
+* `mise exec -- bundle exec rake yard:verify`
+* `mise exec -- bundle exec rake test`
+
+== Acceptance Criteria
+
+* `Leopard::Client#call` derives `:jetstream` vs `:service_api` automatically
+  from the subject by default, with single-flight caching, optional
+  `resolution_ttl:`, `#clear_transport_cache!`, fail-closed JetStream probing,
+  and explicit `transport:` override
+* Returns `Success(Client::Response)` or `Failure(Client::ErrorResponse)`
+  uniformly across both transports
+* Supports Rack-style client middleware (`use`) capable of transforming
+  outbound payloads/headers (e.g. Protobuf encoding) and inbound responses
+  (e.g. Protobuf decoding)
+* Sends `Nats-Msg-Id` on every call and reuses it across retries for safe
+  end-to-end exactly-once integration with `IdempotencyMiddleware`
+* Passes RuboCop, 100% YARD documentation coverage, unit tests, and live NATS
+  JetStream + KV integration tests
