@@ -285,7 +285,25 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
     assert_equal :duplicate_subject_mismatch, result.failure.code
   end
 
+  def test_deleted_duplicate_fails_closed_on_multi_subject_stream_and_succeeds_on_single_subject_stream
+    multi = build_deleted_dup_client(['orders.*']).call('orders.ship', { id: 42 }, msg_id: 'order-42')
+    single = build_deleted_dup_client(['orders.ship']).call('orders.ship', { id: 42 }, msg_id: 'order-42')
+
+    assert_equal [true, :duplicate_subject_unverified, true, true],
+      [multi.failure?, multi.failure.code, single.success?, single.value!.data[:duplicate]]
+  end
+
   private
+
+  def build_deleted_dup_client(subjects)
+    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate: true)
+    cfg = Struct.new(:subjects, :sources, :mirror).new(subjects, nil, nil)
+    js = Object.new
+    js.define_singleton_method(:publish) { |*, **| ack }
+    js.define_singleton_method(:get_msg) { |*, **| raise NATS::JetStream::Error::NotFound }
+    js.define_singleton_method(:stream_info) { |_| Struct.new(:config).new(cfg) }
+    Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :jetstream, logger: @logger)
+  end
 
   def build_binary_cutover_nc(jetstream)
     reply = Struct.new(:data, :header).new('123', { 'Content-Type' => 'application/octet-stream' })

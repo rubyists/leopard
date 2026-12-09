@@ -623,3 +623,81 @@ class ClientLiveCutoverAndStreamDedupIntegrationTest < Minitest::Test
     nil
   end
 end
+
+class ClientWorkQueueDedupIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_workqueue_multi_subject_stream_fails_closed_after_original_message_acked
+    names = build_names
+    prefix = "leopard_cli.wq.#{names[:token]}"
+    create_workqueue_stream(names[:stream], ["#{prefix}.*"])
+    outcomes = run_acked_workqueue_cross_subject(names, prefix)
+
+    assert_equal [0, :duplicate_subject_unverified, :duplicate_subject_unverified], outcomes
+  end
+
+  def test_workqueue_single_subject_stream_allows_same_subject_duplicate_after_ack
+    names = build_names
+    create_workqueue_stream(names[:stream], [names[:subject]])
+    duplicate = run_acked_single_subject_retry(names)
+
+    assert_predicate duplicate, :success?
+    assert duplicate.value!.data[:duplicate]
+  end
+
+  private
+
+  def create_workqueue_stream(name, subjects)
+    @jetstream.add_stream(name:, subjects:, retention: 'workqueue')
+    @streams << name
+  end
+
+  def run_acked_workqueue_cross_subject(names, prefix)
+    msg_id = "wq-#{names[:token]}"
+    publish_and_consume_workqueue(names, "#{prefix}.charge", msg_id)
+    @buckets << (bucket = "cli_wq_#{names[:token]}")
+    second = new_client.call("#{prefix}.ship", { n: 2 }, msg_id:)
+    with_reply = new_client.call("#{prefix}.ship", { n: 2 }, msg_id:, reply: { bucket:, ttl: 60 }, timeout: 2)
+    [@jetstream.stream_info(names[:stream]).state.messages, second.failure.code, with_reply.failure.code]
+  end
+
+  def run_acked_single_subject_retry(names)
+    msg_id = "wqs-#{names[:token]}"
+    publish_and_consume_workqueue(names, names[:subject], msg_id)
+    new_client.call(names[:subject], { n: 1 }, msg_id:)
+  end
+
+  def publish_and_consume_workqueue(names, subject, msg_id)
+    done = Queue.new
+    start_wq_worker(names, subject, done)
+    new_client.call(subject, { n: 1 }, msg_id:)
+    Timeout.timeout(WAIT_TIMEOUT) { done.pop }
+    wait_for_empty_stream(names[:stream])
+  end
+
+  def start_wq_worker(names, subject, done)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    klass.transport :jetstream, fetch_timeout: 0.25
+    klass.endpoint(:events, subject:, durable: names[:durable]) { |msg| (done << msg.msg_id) && Dry::Monads::Success(ok: true) }
+    boot_wq_worker(klass, names)
+  end
+
+  def boot_wq_worker(klass, names)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    wait_for_js_consumer(names)
+    @workers << worker
+  end
+
+  def wait_for_empty_stream(stream)
+    Timeout.timeout(WAIT_TIMEOUT) do
+      sleep 0.05 until @jetstream.stream_info(stream).state.messages.zero?
+    end
+  end
+end

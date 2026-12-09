@@ -147,47 +147,6 @@ module Rubyists
           success_response(request, data:, headers: {}, raw: ack)
         end
 
-        # Finalizes a JetStream `PubAck`, failing fast when a stream-scoped duplicate belongs to a different subject.
-        #
-        # @param client [Object] Connected `NATS::Client`.
-        # @param request [Request] Outbound request.
-        # @param ack [NATS::JetStream::PubAck] Confirmed publish ack.
-        #
-        # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)` on cross-subject dedup collision.
-        def finalize_pub_ack(client, request, ack)
-          orig = duplicate_original_subject(client, ack)
-          return pub_ack_success(request, ack) unless orig && orig != request.subject
-
-          desc = "Nats-Msg-Id #{request.msg_id.inspect} was deduplicated against #{orig.inspect} in stream #{ack.stream} (seq #{ack.seq})"
-          failure_response(request, code: :duplicate_subject_mismatch, description: desc, raw: ack)
-        end
-
-        # Looks up the stored message subject for a duplicate `PubAck` when JetStream exposes `get_msg`.
-        #
-        # @param client [Object] Connected `NATS::Client`.
-        # @param ack [NATS::JetStream::PubAck] Confirmed publish ack.
-        #
-        # @return [String, nil] Original stored subject, or `nil` when not a duplicate or unavailable.
-        def duplicate_original_subject(client, ack)
-          return nil unless ack.duplicate == true && ack.stream && ack.seq
-
-          fetch_stored_subject(client, ack.stream, ack.seq)
-        end
-
-        # Fetches the original message's subject from JetStream for a stream sequence, returning `nil` if unavailable.
-        #
-        # @param client [Object] Connected `NATS::Client`.
-        # @param stream [String] JetStream stream name.
-        # @param seq [Integer] Stream sequence number.
-        #
-        # @return [String, nil]
-        def fetch_stored_subject(client, stream, seq)
-          js = client.jetstream if client.respond_to?(:jetstream)
-          js.get_msg(stream, seq:)&.subject if js.respond_to?(:get_msg)
-        rescue NATS::Error
-          nil
-        end
-
         # Wraps a Service API error reply in `Dry::Monads::Failure(ErrorResponse)`.
         #
         # @param request [Request] Outbound request.

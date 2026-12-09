@@ -35,4 +35,4 @@ Decouple *durable reply storage* from *live client notification*:
 
 * Adds one best-effort core-NATS publish per opted-in durable reply on the server after `kv.put`
 * Replies for duplicate in-flight retries (`PubAck.duplicate == true`) use short-interval `kv.get` polling instead of instant push notification
-* JetStream deduplicates `Nats-Msg-Id` per stream (not per subject); callers publishing to multiple subjects captured by one wildcard stream must use stream-unique `msg_id`s (Leopard fails fast with `:duplicate_subject_mismatch` when a retained duplicate belongs to a different subject)
+* JetStream deduplicates `Nats-Msg-Id` per stream (not per subject); callers publishing to multiple subjects captured by one wildcard stream must use stream-unique `msg_id`s (Leopard fails fast with `:duplicate_subject_mismatch` when a retained duplicate belongs to a different subject, and fails closed with `:duplicate_subject_unverified` if a WorkQueue duplicate in a multi-subject stream has already been deleted)

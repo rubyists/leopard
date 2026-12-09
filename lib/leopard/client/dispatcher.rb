@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'dry/monads'
+require_relative 'pub_ack_verifier'
 require_relative 'response'
 require_relative 'wire'
 
@@ -102,7 +103,7 @@ module Rubyists
           return dispatch_jetstream_auto(request, headers) if @mode == :auto && extra.empty? && @client.respond_to?(:request)
 
           opts = { header: headers, timeout: request.timeout, **extra }
-          Wire.finalize_pub_ack(@client, request, @client.jetstream.publish(request.subject, Wire.serialize(request.payload), **opts))
+          PubAckVerifier.finalize(@client, request, @client.jetstream.publish(request.subject, Wire.serialize(request.payload), **opts))
         end
 
         # Sends a raw NATS request for `:auto` JetStream calls so non-PubAck Service API cutover replies are normalized cleanly.
@@ -130,7 +131,7 @@ module Rubyists
 
           body = Wire.parse_data(msg.data, headers: reply_headers)
           raise Wire.build_api_error(body) if Wire.jetstream_error_payload?(body, reply_headers)
-          return Wire.finalize_pub_ack(@client, request, Wire.build_pub_ack(body)) if Wire.pub_ack_payload?(body, reply_headers)
+          return PubAckVerifier.finalize(@client, request, Wire.build_pub_ack(body)) if Wire.pub_ack_payload?(body, reply_headers)
 
           normalize_service_api_cutover(request, msg, reply_headers, body)
         end
@@ -176,7 +177,7 @@ module Rubyists
           return Wire.success_response(request, data: body, headers:, raw: msg) unless confirmed_cutover?(request, body, headers)
 
           request.transport = :jetstream
-          ack = Wire.finalize_pub_ack(@client, request, Wire.build_pub_ack(body))
+          ack = PubAckVerifier.finalize(@client, request, Wire.build_pub_ack(body))
           return ack if ack.failure?
 
           (spec = request.options&.[](:_reply)) && @reply_watcher ? @reply_watcher.poll(request, spec) : ack

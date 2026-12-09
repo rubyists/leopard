@@ -252,7 +252,9 @@ end
 * **Exactly-once publish safety:** attaches `Nats-Msg-Id` (caller-provided `msg_id:` or generated
   UUID) and reuses it across retries; note that JetStream deduplicates `Nats-Msg-Id` per stream, so
   multiple subjects sharing one wildcard stream require stream-unique `msg_id`s (Leopard fails fast
-  with `:duplicate_subject_mismatch` when a retained duplicate belongs to another subject)
+  with `:duplicate_subject_mismatch` when a retained duplicate belongs to another subject, and fails
+  closed with `:duplicate_subject_unverified` when a deleted WorkQueue duplicate in a multi-subject
+  stream cannot be verified against `request.subject`)
 * **Client middleware (`#use`):** transforms outbound `Client::Request` payloads/headers (e.g.
   Protobuf encoding) and inbound `Client::Response` objects (e.g. Protobuf decoding)
 * **Durable JetStream replies (`reply: true` / `#fetch_reply`):** pass `reply: true` (or
