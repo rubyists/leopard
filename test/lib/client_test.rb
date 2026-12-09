@@ -192,19 +192,6 @@ class LeopardClientResilienceTest < Minitest::Test
     assert_equal [:transport_error, 2], [result.failure.code, probes]
   end
 
-  def test_migration_fallback_runs_middleware_once_without_double_encoding
-    sent_payloads = []
-    client = build_migrating_client(sent_payloads) do |cfg|
-      cfg.use BinaryCodecMiddleware, prefix: 'PROTO:'
-    end
-
-    result = client.call('orders.created', { v: 1 })
-
-    assert_predicate result, :success?
-    assert_equal ['PROTO:{"v":1}', 'PROTO:{"v":1}'], sent_payloads
-    assert_equal :jetstream, result.value!.transport
-  end
-
   private
 
   def expected_header_names
@@ -221,30 +208,9 @@ class LeopardClientResilienceTest < Minitest::Test
     end
     Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :jetstream, logger: @logger)
   end
-
-  def build_migrating_client(sent_payloads, &)
-    probes = 0
-    js = Object.new
-    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) == 1 ? raise(NATS::JetStream::Error::NotFound) : 'ORDERS' }
-    nc = build_migrating_nc(js, sent_payloads)
-    Rubyists::Leopard::Client.new(client: nc, transport: :auto, logger: @logger, &)
-  end
-
-  def build_migrating_nc(jetstream, sent_payloads)
-    calls = 0
-    nc = Object.new
-    nc.define_singleton_method(:jetstream) { jetstream }
-    nc.define_singleton_method(:request) do |_sub, payload, **|
-      sent_payloads << payload
-      raise NATS::IO::NoRespondersError if (calls += 1) == 1
-
-      Struct.new(:data, :header).new('{"stream":"ORDERS","seq":2}', {})
-    end
-    nc
-  end
 end
 
-class LeopardClientCutoverAndDedupTest < Minitest::Test
+class LeopardClientDedupAndKvResilienceTest < Minitest::Test
   def setup
     @logger = Object.new
     @logger.define_singleton_method(:info) { |*, **| nil }
@@ -252,24 +218,16 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
     @logger.define_singleton_method(:error) { |*, **| nil }
   end
 
-  def test_binary_reply_keeps_string_type_on_first_call_after_jetstream_to_service_api_cutover
-    js = Object.new.tap { |j| j.define_singleton_method(:find_stream_name_by_subject) { |_| 'ORDERS' } }
-    client = Rubyists::Leopard::Client.new(client: build_binary_cutover_nc(js), transport: :auto, logger: @logger)
-    pairs = [1, 2].map { |n| client.call('orders.bin', { n: }).value! }.map { |r| [r.transport, r.data] }
+  def test_auto_jetstream_publishes_directly_via_jetstream_client
+    ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 7, duplicate: false)
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| 'ORDERS' }
+    js.define_singleton_method(:publish) { |*, **| ack }
+    client = Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :auto, logger: @logger)
 
-    assert_equal [[:service_api, '123'], [:service_api, '123']], pairs
-  end
+    result = client.call('orders.created', { id: 7 }, msg_id: 'ord-7')
 
-  def test_service_api_to_jetstream_cutover_translates_expectations_and_fails_on_api_error
-    seen_headers = []
-    client = build_cutover_precondition_client(seen_headers)
-
-    first = client.call('orders.ev', { step: 1 })
-    second = client.call('orders.ev', { step: 2 }, expected_stream: 'WRONG_STREAM')
-
-    assert_equal :service_api, first.value!.transport
-    assert_equal 'WRONG_STREAM', seen_headers.last['Nats-Expected-Stream']
-    assert_equal [:jetstream, '10060'], [second.failure.transport, second.failure.code]
+    assert_equal [:jetstream, 7], [result.value!.transport, result.value!.data[:seq]]
   end
 
   def test_duplicate_pub_ack_for_different_subject_fails_fast_with_duplicate_subject_mismatch
@@ -293,7 +251,7 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
       [multi.failure?, multi.failure.code, single.success?, single.value!.data[:duplicate]]
   end
 
-  def test_auto_mode_pre_publish_kv_no_responders_does_not_migrate_to_service_api
+  def test_auto_mode_pre_publish_kv_no_responders_never_publishes_or_reprobes
     sent = false
     probes = 0
     client = build_auto_kv_failure_client(-> { probes += 1 }, -> { sent = true })
@@ -306,14 +264,20 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
   private
 
   def build_auto_kv_failure_client(on_probe, on_send)
-    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::IO::NoRespondersError, 'kv down' } }
-    js = Object.new
-    js.define_singleton_method(:find_stream_name_by_subject) { |_| on_probe.call == 1 ? 'ORDERS' : raise(NATS::JetStream::Error::NotFound) }
-    js.define_singleton_method(:key_value) { |_| kv }
+    js = build_auto_kv_failure_js(on_probe, on_send)
     nc = Object.new
     nc.define_singleton_method(:jetstream) { js }
-    nc.define_singleton_method(:request) { |*, **| on_send.call && Struct.new(:data, :header).new('{"ok":true}', {}) }
+    nc.define_singleton_method(:request) { |*, **| on_send.call && raise('must not request') }
     Rubyists::Leopard::Client.new(client: nc, transport: :auto, logger: @logger)
+  end
+
+  def build_auto_kv_failure_js(on_probe, on_send)
+    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::IO::NoRespondersError, 'kv down' } }
+    Object.new.tap do |js|
+      js.define_singleton_method(:find_stream_name_by_subject) { |_| on_probe.call == 1 ? 'ORDERS' : raise(NATS::JetStream::Error::NotFound) }
+      js.define_singleton_method(:key_value) { |_| kv }
+      js.define_singleton_method(:publish) { |*, **| on_send.call && raise('must not publish') }
+    end
   end
 
   def build_deleted_dup_client(subjects)
@@ -324,33 +288,5 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
     js.define_singleton_method(:get_msg) { |*, **| raise NATS::JetStream::Error::NotFound }
     js.define_singleton_method(:stream_info) { |_| Struct.new(:config).new(cfg) }
     Rubyists::Leopard::Client.new(client: Struct.new(:jetstream).new(js), transport: :jetstream, logger: @logger)
-  end
-
-  def build_binary_cutover_nc(jetstream)
-    reply = Struct.new(:data, :header).new('123', { 'Content-Type' => 'application/octet-stream' })
-    Object.new.tap do |nc|
-      nc.define_singleton_method(:jetstream) { jetstream }
-      nc.define_singleton_method(:request) { |*, **| reply }
-    end
-  end
-
-  def build_cutover_precondition_client(seen_headers)
-    probes = 0
-    js = Object.new
-    js.define_singleton_method(:find_stream_name_by_subject) { |_| (probes += 1) == 1 ? raise(NATS::JetStream::Error::NotFound) : 'ORDERS' }
-    nc = build_cutover_precondition_nc(js, seen_headers)
-    Rubyists::Leopard::Client.new(client: nc, transport: :auto, logger: @logger)
-  end
-
-  def build_cutover_precondition_nc(jetstream, seen_headers)
-    calls = 0
-    err_json = '{"error":{"code":400,"err_code":10060,"description":"expected stream does not match"}}'
-    Object.new.tap do |nc|
-      nc.define_singleton_method(:jetstream) { jetstream }
-      nc.define_singleton_method(:request) do |_sub, _payload, header:, **|
-        seen_headers << header.dup
-        Struct.new(:data, :header).new((calls += 1) == 1 ? '{"ok":true}' : err_json, {})
-      end
-    end
   end
 end

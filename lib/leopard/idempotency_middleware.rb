@@ -3,7 +3,6 @@
 require 'dry/monads'
 require_relative 'errors'
 require_relative 'idempotency/stores/nats_kv'
-require_relative 'nats_jetstream_endpoint'
 
 module Rubyists
   module Leopard
@@ -84,37 +83,19 @@ module Rubyists
         prefix ? "#{prefix}/#{raw_key}" : raw_key.to_s
       end
 
-      # Resolves the key namespace so independent fan-out consumers never collide while default-durable
-      # JetStream endpoints share the subject namespace with Service API listeners during live cutovers.
+      # Resolves the key namespace so independent listeners sharing the default bucket never collide.
       #
-      # Listeners using a custom JetStream `durable:` during an overlapping Service API cutover should pass
-      # an explicit shared `namespace:`.
+      # Pass an explicit shared `namespace:` on both listeners if running an overlapping Service API and
+      # JetStream cutover on the same subject.
       #
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [String, nil] Namespace prefix, or `nil` when unavailable.
       def resolved_namespace(wrapper)
-        return @opts[:namespace].to_s unless blank?(@opts[:namespace])
-
         consumer = wrapper.metadata.respond_to?(:consumer) ? wrapper.metadata.consumer : nil
         subject = wrapper.raw.respond_to?(:subject) ? wrapper.raw.subject : nil
-        candidate = subject_scoped_consumer?(consumer, subject) ? subject : consumer
+        candidate = @opts[:namespace] || (blank?(consumer) ? subject : consumer)
         blank?(candidate) ? nil : candidate.to_s
-      end
-
-      # Reports whether the namespace should use `subject` (Service API or Leopard's auto-derived durable).
-      #
-      # @param consumer [String, nil] JetStream consumer durable name, when present.
-      # @param subject [String, nil] Message NATS subject.
-      #
-      # @return [Boolean]
-      def subject_scoped_consumer?(consumer, subject)
-        return true if blank?(consumer)
-        return false if blank?(subject)
-
-        consumer == NatsJetstreamEndpoint.derive_durable_name(subject)
-      rescue ConfigurationError
-        false
       end
 
       # Derives a fallback key from JetStream stream name and stream sequence when `Nats-Msg-Id` is absent.

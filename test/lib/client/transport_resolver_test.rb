@@ -74,15 +74,14 @@ class ClientTransportResolverTest < Minitest::Test
   end
 
   def test_stale_in_flight_probe_does_not_overwrite_post_invalidation_cache
-    started = Queue.new
-    release = Queue.new
-    js = build_gated_js(started, release) { 'ORDERS' }
+    started, release = Array.new(2) { Queue.new }
+    probes = 0
+    js = build_gated_js(started, release) { (probes += 1) == 1 ? 'ORDERS' : raise(NATS::JetStream::Error::NotFound) }
     resolver = Rubyists::Leopard::Client::TransportResolver.new(jetstream: js, logger: @logger)
-
     t1 = Thread.new { resolver.resolve('orders.created') }
     started.pop
-    resolver.update('orders.created', :service_api, reason: 'cutover')
-    release << true
+    resolver.invalidate('orders.created', reason: 'cutover')
+    2.times { release << true }
     t1.join
 
     assert_equal :service_api, resolver.resolve('orders.created')

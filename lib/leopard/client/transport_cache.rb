@@ -85,20 +85,6 @@ module Rubyists
           end
         end
 
-        # Unconditionally writes an observed transport for `subject` and advances its generation.
-        #
-        # @param subject [String] Target NATS subject.
-        # @param transport [Symbol] Observed transport.
-        #
-        # @return [Symbol]
-        def write(subject, transport)
-          @mutex.synchronize do
-            @generations[subject] += 1
-            write_entry(subject, transport) unless disabled?
-          end
-          transport
-        end
-
         # Clears all cached entries and advances the global generation.
         #
         # @return [void]

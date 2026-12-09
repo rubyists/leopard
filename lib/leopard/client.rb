@@ -123,7 +123,7 @@ module Rubyists
       def call(subject, payload = nil, headers: {}, msg_id: nil, transport: nil, timeout: @timeout, reply: nil, **options) # rubocop:disable Metrics/ParameterLists
         full_subject = @prefix ? "#{@prefix}.#{subject}" : subject.to_s
         mode = transport.nil? ? @transport : normalize_transport!(transport)
-        run_middleware(build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, reply:, options:), mode)
+        run_middleware(build_request(full_subject, payload, headers:, msg_id:, transport: mode, timeout:, reply:, options:))
       end
 
       # Reads a durable JetStream reply directly from NATS KV from any pod without needing a `client_id`.
@@ -237,13 +237,12 @@ module Rubyists
       # Executes the composed client middleware stack around {Dispatcher}.
       #
       # @param request [Request] Outbound request.
-      # @param mode [Symbol] Requested transport mode (`:auto`, `:service_api`, or `:jetstream`).
       #
       # @return [Dry::Monads::Result]
-      def run_middleware(request, mode)
+      def run_middleware(request)
         terminal = Dispatcher.new(
           client: @nc, resolver: @resolver, reply_watcher: @reply_watcher,
-          mode:, retries: @retries, retry_delay: @retry_delay
+          retries: @retries, retry_delay: @retry_delay
         )
         stack = @middleware.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
           kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)

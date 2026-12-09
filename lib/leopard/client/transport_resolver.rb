@@ -49,51 +49,6 @@ module Rubyists
           @logger.info 'Invalidated cached client transport', subject:, reason:
         end
 
-        # Stores an observed transport for a subject and advances its generation.
-        #
-        # @param subject [String] Subject to update.
-        # @param transport [Symbol] Observed transport (`:jetstream` or `:service_api`).
-        # @param reason [String] Human-readable reason logged for diagnostics.
-        #
-        # @return [Symbol] The stored transport.
-        def update(subject, transport, reason:)
-          @cache.write(subject, transport)
-          log_resolution(subject, transport, reason)
-          transport
-        end
-
-        # Verifies that JetStream captures `subject` (optionally matching `expected_stream`) and updates the cache.
-        #
-        # @param subject [String] Subject to verify.
-        # @param expected_stream [String, nil] Optional stream name reported by a candidate PubAck.
-        #
-        # @return [Boolean] `true` if JetStream confirmed a matching stream captures `subject`.
-        def confirm_jetstream(subject, expected_stream: nil)
-          stream = jetstream_client.find_stream_name_by_subject(subject)
-          return false if expected_stream && stream != expected_stream
-
-          update(subject, :jetstream, reason: "captured by stream #{stream}")
-          true
-        rescue NATS::Error
-          false
-        end
-
-        # Invalidates a subject and re-probes; leaves it uncached if the resolved transport did not change.
-        #
-        # @param subject [String] Subject to re-probe.
-        # @param previous [Symbol] Previously cached transport.
-        # @param reason [String] Error code or reason that triggered invalidation.
-        #
-        # @return [Symbol, nil] New transport if it changed, or `nil` when unchanged (left uncached).
-        def re_resolve(subject, previous:, reason:)
-          invalidate(subject, reason:)
-          resolved = resolve(subject)
-          return resolved unless resolved == previous
-
-          invalidate(subject, reason: 'transport unchanged after error')
-          nil
-        end
-
         # Clears all cached subject-to-transport mappings.
         #
         # @return [void]

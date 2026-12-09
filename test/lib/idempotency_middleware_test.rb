@@ -149,12 +149,11 @@ class IdempotencyMiddlewareTest < Minitest::Test
     assert_raises(Rubyists::Leopard::ConfigurationError) { build_middleware(lease_ttl: 0) { :ok } }
   end
 
-  def test_default_derived_jetstream_durable_shares_subject_namespace_with_service_api
+  def test_explicit_shared_namespace_deduplicates_service_api_and_jetstream_deliveries
     calls = 0
     raw = Struct.new(:subject).new('orders.charge')
-    derived = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('orders.charge')
-    app = build_middleware { |_| (calls += 1) && Success('once') }
-    meta = Struct.new(:consumer).new(derived)
+    app = build_middleware(namespace: 'orders.charge') { |_| (calls += 1) && Success('once') }
+    meta = Struct.new(:consumer).new('orders-charge-worker')
 
     results = [nil, meta].map { |m| app.call(build_wrapper(msg_id: 'cut-1', metadata: m, raw:)) }
 

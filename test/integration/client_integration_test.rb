@@ -123,27 +123,7 @@ class ClientAutoTransportIntegrationTest < Minitest::Test
     assert_no_more_events(executions)
   end
 
-  def test_self_heals_when_subject_migrates_from_service_api_to_jetstream
-    names = build_names
-    worker = start_service_api_listener(names)
-    client = new_client
-
-    outcomes = run_migration_sequence(client, worker, names)
-
-    assert_equal %i[service_api no_responders jetstream], outcomes
-  end
-
   private
-
-  def run_migration_sequence(client, worker, names)
-    first = client.call(names[:subject], { action: 'ok' })
-    worker.stop
-    @workers.delete(worker)
-    missing = client.call(names[:subject], { during_cutover: true })
-    create_stream(names)
-    second = client.call(names[:subject], { migrated: true })
-    [first.value!.transport, missing.failure.code, second.value!.transport]
-  end
 
   def start_service_api_listener(names)
     klass = Class.new { include Rubyists::Leopard::NatsApiServer }
@@ -213,7 +193,7 @@ class ClientAutoTransportIntegrationTest < Minitest::Test
   end
 end
 
-class ClientCutoverAndExpectationsIntegrationTest < Minitest::Test
+class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
   include ClientIntegrationHelpers
 
   def setup = setup_client_context
@@ -228,25 +208,25 @@ class ClientCutoverAndExpectationsIntegrationTest < Minitest::Test
     assert_equal 1, @jetstream.stream_info(names[:stream]).state.messages
   end
 
-  def test_zero_gap_cutover_from_service_api_to_jetstream_normalizes_without_resending
+  def test_reusing_msg_id_across_subjects_in_single_stream_fails_fast
     names = build_names
-    worker = start_counting_service_api(names, Queue.new)
-    transports, seqs = run_service_api_to_js_cutover(new_client, worker, names)
+    @jetstream.add_stream(name: names[:stream], subjects: ["leopard_cli.wild.#{names[:token]}.*"])
+    @streams << names[:stream]
+    outcomes = run_cross_subject_dedup_calls(new_client, names)
 
-    assert_equal %i[service_api jetstream jetstream], transports
-    assert_equal [1, 2], seqs
-    assert_equal 2, @jetstream.stream_info(names[:stream]).state.messages
+    assert_equal [true, :duplicate_subject_mismatch, :duplicate_subject_mismatch, 1], outcomes
   end
 
-  def test_zero_gap_cutover_from_jetstream_to_service_api_normalizes_without_resending
+  def test_documented_overlapping_cutover_with_shared_namespace_and_cache_clear_executes_once
     executions = Queue.new
     names = build_names
-    create_stream(names)
-    summary = run_js_to_service_api_cutover(new_client, names, executions)
+    @buckets << names[:bucket]
+    client = setup_shared_namespace_overlap(names, executions)
+    client.clear_transport_cache!
+    result = client.call(names[:subject], { step: 2 }, msg_id: "cut-#{names[:token]}")
 
-    assert_equal [:jetstream, :service_api, { 'handled' => 2 }], summary
-    assert_equal 2, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
-    assert_empty executions
+    assert_equal [:jetstream, "cut-#{names[:token]}"], [result.value!.transport, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
+    assert_no_extra_execution(executions)
   end
 
   private
@@ -258,55 +238,59 @@ class ClientCutoverAndExpectationsIntegrationTest < Minitest::Test
     [wrong_stream.failure?, first_ok.success?, wrong_seq.failure?]
   end
 
-  def run_service_api_to_js_cutover(client, worker, names)
-    first = client.call(names[:subject], { step: 1 })
-    switch_service_api_to_jetstream(worker, names)
-    second = client.call(names[:subject], { step: 2 })
-    third = client.call(names[:subject], { step: 3 })
-    [[first, second, third].map { |r| r.value!.transport }, [second.value!.data[:seq], third.value!.data[:seq]]]
+  def run_cross_subject_dedup_calls(client, names)
+    msg_id = "order-#{names[:token]}"
+    prefix = "leopard_cli.wild.#{names[:token]}"
+    @buckets << (bucket = "cli_wild_#{names[:token]}")
+    first = client.call("#{prefix}.charge", { n: 1 }, msg_id:)
+    second = client.call("#{prefix}.ship", { n: 2 }, msg_id:)
+    with_reply = client.call("#{prefix}.ship", { n: 2 }, msg_id:, reply: { bucket:, ttl: 60 }, timeout: 2)
+    [first.success?, second.failure.code, with_reply.failure.code, stream_messages(names)]
   end
 
-  def run_js_to_service_api_cutover(client, names, executions)
-    first = client.call(names[:subject], { step: 1 })
-    switch_jetstream_to_service_api(names, executions)
-    second = client.call(names[:subject], { step: 2 })
-    [first.value!.transport, second.value!.transport, second.value!.data]
-  end
+  def stream_messages(names) = @jetstream.stream_info(names[:stream]).state.messages
 
-  def switch_service_api_to_jetstream(worker, names)
-    worker.stop
-    @workers.delete(worker)
+  def setup_shared_namespace_overlap(names, executions)
+    start_shared_ns_worker("#{names[:service]}Old", names, executions)
+    client = new_client
+    client.call(names[:subject], { step: 1 }, msg_id: "warm-#{names[:token]}")
+    Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
     create_stream(names)
+    start_shared_ns_worker("#{names[:service]}New", names, executions, jetstream: true)
+    wait_for_js_consumer(names)
+    client
   end
 
-  def switch_jetstream_to_service_api(names, executions)
-    @jetstream.delete_stream(names[:stream])
-    @streams.delete(names[:stream])
-    start_counting_service_api(names, executions)
-  end
-
-  def start_counting_service_api(names, executions)
-    klass = build_counting_service_class(names, executions)
+  def start_shared_ns_worker(service_name, names, executions, jetstream: false)
+    klass = build_shared_ns_class(service_name, names, executions, jetstream:)
     worker = klass.new
-    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: service_name, version: '1.0.0' })
     @workers << worker
-    worker
   end
 
-  def build_counting_service_class(names, executions)
-    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
-    klass.config.logger = SemanticLogger[:ClientIntegration]
-    self.class.const_set(names[:service], klass)
-    @service_classes << klass
-    klass.endpoint(:events, subject: names[:subject], &counting_handler(executions))
+  def build_shared_ns_class(service_name, names, executions, jetstream: false)
+    klass = register_integration_service(service_name)
+    klass.transport :jetstream, fetch_timeout: 0.25 if jetstream
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], namespace: names[:subject], ttl: 60
+    opts = jetstream ? { subject: names[:subject], durable: names[:durable] } : { subject: names[:subject] }
+    klass.endpoint(:events, **opts) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(ok: true) }
     klass
   end
 
-  def counting_handler(executions)
-    lambda do |msg|
-      executions << msg.data['step']
-      Dry::Monads::Success(handled: msg.data['step'])
-    end
+  def register_integration_service(service_name)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(service_name, klass)
+    @service_classes << klass
+    klass
+  end
+
+  def assert_no_extra_execution(queue)
+    Timeout.timeout(0.6) { queue.pop }
+
+    flunk 'expected strictly one execution during overlapping cutover'
+  rescue Timeout::Error
+    nil
   end
 end
 
@@ -499,128 +483,6 @@ class ClientDurableReplyRecoveryIntegrationTest < Minitest::Test
     worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
     wait_for_js_consumer(names)
     @workers << worker
-  end
-end
-
-class ClientLiveCutoverAndStreamDedupIntegrationTest < Minitest::Test
-  include ClientIntegrationHelpers
-
-  def setup = setup_client_context
-  def teardown = teardown_client_context
-
-  def test_live_overlapping_service_api_and_jetstream_cutover_executes_once
-    executions = Queue.new
-    names = build_names
-    @buckets << names[:bucket]
-    client = warm_overlapping_cutover(names, executions)
-    client.call(names[:subject], { step: 2 }, msg_id: "cut-#{names[:token]}")
-
-    assert_equal "cut-#{names[:token]}", Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
-    assert_no_extra_execution(executions)
-  end
-
-  def test_first_publish_after_service_api_to_jetstream_cutover_enforces_preconditions
-    names = build_names
-    summary = run_cutover_precondition_sequence(new_client, names)
-
-    assert_equal [:service_api, true, :jetstream, true, 1], summary
-  end
-
-  def test_reusing_msg_id_across_subjects_in_single_stream_fails_fast
-    names = build_names
-    @jetstream.add_stream(name: names[:stream], subjects: ["leopard_cli.wild.#{names[:token]}.*"])
-    @streams << names[:stream]
-    outcomes = run_cross_subject_dedup_calls(new_client, names)
-
-    assert_equal [true, :duplicate_subject_mismatch, :duplicate_subject_mismatch, 1], outcomes
-  end
-
-  private
-
-  def warm_overlapping_cutover(names, executions)
-    start_overlapping_service_api(names, executions)
-    client = new_client
-    client.call(names[:subject], { step: 1 }, msg_id: "warm-#{names[:token]}")
-    Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
-    start_overlapping_jetstream(names, executions)
-    client
-  end
-
-  def run_cutover_precondition_sequence(client, names)
-    warm = warm_and_cutover_service_api(client, names)
-    rejected = client.call(names[:subject], { step: 2 }, expected_stream: 'WRONG_STREAM')
-    accepted = client.call(names[:subject], { step: 3 }, expected_stream: names[:stream])
-    [warm, rejected.failure?, rejected.failure.transport, accepted.success?, stream_messages(names)]
-  end
-
-  def warm_and_cutover_service_api(client, names)
-    worker = start_plain_service_api(names)
-    warm = client.call(names[:subject], { step: 1 }).value!.transport
-    @workers.delete(worker)&.stop
-    create_stream(names)
-    warm
-  end
-
-  def run_cross_subject_dedup_calls(client, names)
-    msg_id = "order-#{names[:token]}"
-    prefix = "leopard_cli.wild.#{names[:token]}"
-    @buckets << (bucket = "cli_wild_#{names[:token]}")
-    first = client.call("#{prefix}.charge", { n: 1 }, msg_id:)
-    second = client.call("#{prefix}.ship", { n: 2 }, msg_id:)
-    with_reply = client.call("#{prefix}.ship", { n: 2 }, msg_id:, reply: { bucket:, ttl: 60 }, timeout: 2)
-    [first.success?, second.failure.code, with_reply.failure.code, stream_messages(names)]
-  end
-
-  def stream_messages(names) = @jetstream.stream_info(names[:stream]).state.messages
-
-  def start_plain_service_api(names)
-    klass = build_named_class("#{names[:service]}Plain")
-    klass.endpoint(:events, subject: names[:subject]) { |_| Dry::Monads::Success(ok: true) }
-    boot_worker(klass, "#{names[:service]}Plain")
-  end
-
-  def start_overlapping_service_api(names, executions)
-    klass = build_idempotent_class("#{names[:service]}Old", names, executions)
-    boot_worker(klass, "#{names[:service]}Old")
-  end
-
-  def start_overlapping_jetstream(names, executions)
-    create_stream(names)
-    klass = build_idempotent_class("#{names[:service]}New", names, executions, jetstream: true)
-    boot_worker(klass, "#{names[:service]}New")
-    derived = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name(names[:subject])
-    wait_for_js_consumer(stream: names[:stream], durable: derived)
-  end
-
-  def build_idempotent_class(name, names, executions, jetstream: false)
-    klass = build_named_class(name)
-    klass.transport :jetstream, fetch_timeout: 0.25 if jetstream
-    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
-    klass.endpoint(:events, subject: names[:subject]) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(ok: true) }
-    klass
-  end
-
-  def build_named_class(name)
-    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
-    klass.config.logger = SemanticLogger[:ClientIntegration]
-    self.class.const_set(name, klass)
-    @service_classes << klass
-    klass
-  end
-
-  def boot_worker(klass, service_name)
-    worker = klass.new
-    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: service_name, version: '1.0.0' })
-    @workers << worker
-    worker
-  end
-
-  def assert_no_extra_execution(queue)
-    Timeout.timeout(0.6) { queue.pop }
-
-    flunk 'expected strictly one execution during overlapping cutover'
-  rescue Timeout::Error
-    nil
   end
 end
 

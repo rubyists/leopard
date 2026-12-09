@@ -216,7 +216,7 @@ end
 * Marks completion in the store strictly *before* `ack_sync` runs so a crash between `store.complete` and `ack_sync` replays the cached result without re-running the handler
 * Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
 * *Lease boundaries and external side effects:* a crash between a handler's side effect and `store.complete` leaves the key `in_progress` until `lease_ttl` expires, after which redelivery takes over and re-executes the handler; a handler that outlives `lease_ttl` can also be taken over while still running (its late `store.complete` is rejected by CAS). Size `lease_ttl` safely above max handler runtime, and guard external side effects with their own idempotency key or transactional coordination
-* *Namespaces and live Service API <-> JetStream cutovers:* default-durable JetStream endpoints and Service API endpoints share the message `subject` namespace automatically, so overlapping cutovers sharing a bucket execute each `Nats-Msg-Id` once; custom JetStream `durable:` consumers isolate by consumer name (preserving multi-consumer fan-out) and should pass an explicit shared `namespace:` on both listeners during overlapping cutovers
+* *Namespaces and overlapping cutovers:* keys are namespaced by JetStream consumer durable name (or message `subject` on Service API) so independent fan-out consumers sharing a bucket never collide; if running an overlapping Service API and JetStream listener on the same subject during a migration, pass the same explicit `namespace:` on both listeners
 * Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
 
 == Client (`Rubyists::Leopard::Client`)
@@ -246,7 +246,8 @@ end
 * **Subject-derived transport (`transport: :auto` default):** probes JetStream once on the first
   `#call` for a subject, logs the selected transport and reason, and caches the mapping so
   subsequent calls do zero stream checks (fails closed during JetStream outages rather than
-  misrouting; pass `transport: :service_api` explicitly on non-JetStream brokers)
+  misrouting; configure `resolution_ttl:` or call `#clear_transport_cache!` to re-probe without
+  restarting, or pass `transport: :service_api` explicitly on non-JetStream brokers)
 * **Uniform `Success(Client::Response)` / `Failure(Client::ErrorResponse)` results:** parses JSON
   replies, decodes Service API error headers, and wraps JetStream `PubAck` metadata
 * **Exactly-once publish safety:** attaches `Nats-Msg-Id` (caller-provided `msg_id:` or generated
@@ -264,6 +265,22 @@ end
   for an explicit `msg_id:`, or recover results from any pod via `client.fetch_reply(subject, msg_id)`
 * **Long-running resilience:** owned connections default to `reconnect: true` and
   `max_reconnect_attempts: -1` with SemanticLogger disconnect/reconnect callbacks
+
+=== Migrating Endpoints Between Service API and JetStream
+
+`Client` resolves a subject's transport once and caches it rather than trying to guess or rewrite
+transports mid-flight. Use one of these operational patterns when migrating an endpoint:
+
+* **Versioned subjects (recommended, zero-downtime, zero overlap):** create the JetStream stream
+  and deploy the JetStream consumer on a new subject version (for example, `orders.v2.charge`),
+  roll callers over to `orders.v2.charge`, wait for in-flight requests on `orders.v1.charge` to
+  drain, and retire the old Service API listener
+* **In-place subject cutover with shared `namespace:`:** if you must keep the same subject during
+  a brief rolling overlap, configure `IdempotencyMiddleware` with the same `bucket:` and an
+  explicit shared `namespace:` (for example, `namespace: 'orders.charge'`) on both the Service API
+  and JetStream listeners so dual deliveries execute once; transition long-lived clients by
+  deploying with `transport: :jetstream`, configuring a short `resolution_ttl:`, or calling
+  `client.clear_transport_cache!` after the stream is live and the old listener has drained
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.

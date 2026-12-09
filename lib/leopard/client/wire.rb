@@ -24,9 +24,6 @@ module Rubyists
           expected_last_subject_sequence: 'Nats-Expected-Last-Subject-Sequence',
         }.freeze
 
-        # Valid top-level JSON keys returned in a JetStream `PubAck` payload.
-        PUB_ACK_KEYS = %w[stream seq duplicate domain val batch count].freeze
-
         module_function
 
         # Translates JetStream expectation options into wire headers and returns remaining publish options.
@@ -87,41 +84,6 @@ module Rubyists
         #
         # @return [Boolean]
         def service_error?(headers) = headers.key?(ERROR_HEADER) || headers.key?(ERROR_CODE_HEADER)
-
-        # Reports whether a decoded reply matches a JetStream `PubAck` JSON object.
-        #
-        # @param body [Object] Decoded reply body.
-        # @param headers [Hash] Reply headers.
-        #
-        # @return [Boolean]
-        def pub_ack_payload?(body, headers)
-          headers.empty? && body.is_a?(Hash) && body['stream'].is_a?(String) &&
-            body['seq'].is_a?(Integer) && (body.keys - PUB_ACK_KEYS).empty?
-        end
-
-        # Reports whether a decoded reply is a JetStream API error payload.
-        #
-        # @param body [Object] Decoded reply body.
-        # @param headers [Hash] Reply headers.
-        #
-        # @return [Boolean]
-        def jetstream_error_payload?(body, headers)
-          headers.empty? && body.is_a?(Hash) && body['error'].is_a?(Hash) && body['error']['code'].is_a?(Integer)
-        end
-
-        # Builds a `NATS::JetStream::PubAck` from a decoded JSON hash.
-        #
-        # @param body [Hash] Decoded PubAck JSON hash.
-        #
-        # @return [NATS::JetStream::PubAck]
-        def build_pub_ack(body) = NATS::JetStream::PubAck.new(body.transform_keys(&:to_sym))
-
-        # Builds a `NATS::JetStream::Error::APIError` from a decoded JetStream error hash.
-        #
-        # @param body [Hash] Decoded JetStream reply hash containing an `'error'` object.
-        #
-        # @return [NATS::JetStream::Error::APIError]
-        def build_api_error(body) = NATS::JetStream::Error::APIError.new(body['error'].transform_keys(&:to_sym))
 
         # Wraps a successful response payload in `Dry::Monads::Success(Response)`.
         #
