@@ -53,25 +53,26 @@ rollback without any client cache invalidation window.
 
 === Playbook
 
-. *Ensure both versions share an idempotency namespace (or pin retries to the original subject):*
-  if an ambiguous `v1` attempt might be retried on `v2` during rollout (or a `v2` attempt retried
-  on `v1` during rollback), both listeners *must* share the same idempotency `bucket:` and an
-  explicit `namespace:` (for example, `namespace: 'orders.charge'`) and callers must reuse the same
-  logical operation `msg_id:` across the retry
+. *Preserve `v1`'s existing idempotency `bucket:` and effective `namespace:` on `v2` (and/or pin
+  retries to the original subject):* do *not* change `OrdersV1Listener`'s namespace during rollout —
+  changing it would orphan records written before the deploy. Instead, leave `v1` untouched and
+  configure `OrdersV2Listener` with `v1`'s existing `bucket:` and effective `namespace:` (its
+  default `orders.v1.charge`, or whatever explicit `namespace:` `v1` already used) while preserving
+  the logical operation `msg_id:` across retries
 . *Provision the JetStream stream* on a new subject version (for example, `orders.v2.charge`) with
   an appropriate `duplicate_window` and retention policy (`workqueue` or `limits`)
 . *Deploy the JetStream listener* with `transport :jetstream`, an explicit `durable:` consumer
-  name, and `IdempotencyMiddleware` sharing `bucket:` and `namespace:` with `v1`:
+  name, and `IdempotencyMiddleware` carrying forward `v1`'s existing `bucket:` and effective
+  `namespace:`:
 +
 [source,ruby]
 ----
-# Existing Service API listener (sharing bucket + explicit namespace with v2)
+# Existing Service API listener — unchanged (default effective namespace is 'orders.v1.charge')
 class OrdersV1Listener
   include Rubyists::Leopard::NatsApiServer
 
   use Rubyists::Leopard::IdempotencyMiddleware,
     bucket: 'orders_idempotency',
-    namespace: 'orders.charge',
     ttl: 86_400,
     lease_ttl: 30
 
@@ -80,7 +81,8 @@ class OrdersV1Listener
   end
 end
 
-# New JetStream listener on v2 (same bucket + explicit namespace prevents v1/v2 double-charge)
+# New JetStream listener on v2 — carries forward v1's existing bucket and effective namespace
+# so retries of pre-rollout or in-flight v1 operations hit the same KV records
 class OrdersV2Listener
   include Rubyists::Leopard::NatsApiServer
 
@@ -88,7 +90,7 @@ class OrdersV2Listener
 
   use Rubyists::Leopard::IdempotencyMiddleware,
     bucket: 'orders_idempotency',
-    namespace: 'orders.charge',
+    namespace: 'orders.v1.charge',
     ttl: 86_400,
     lease_ttl: 30
 
@@ -98,9 +100,9 @@ class OrdersV2Listener
 end
 ----
 . *Roll callers over* to `orders.v2.charge`:
-  * Pin in-flight retries to the original subject (`orders.v1.charge`) whenever possible, and share
-    the operation `msg_id:` plus explicit `namespace:` across `v1` and `v2` so cross-version retries
-    during rollout or rollback still execute strictly once
+  * Pin in-flight retries to the original subject (`orders.v1.charge`) whenever possible, and keep
+    the same operation `msg_id:` across retries so carrying forward `v1`'s effective `namespace:` on
+    `v2` deduplicates any retry that crosses versions during rollout or rollback
   * Clients using `transport: :auto` discover `:jetstream` automatically on the first call to
     `orders.v2.charge` (or set `transport: :jetstream` explicitly)
   * If callers expect a handler return payload rather than a `PubAck`, opt into durable KV replies
@@ -112,8 +114,10 @@ end
 
 * Zero reply-inbox contention between core-NATS Service API subscribers and the JetStream stream
 * No client transport cache staleness or `resolution_ttl:` tuning required
+* No redeploy needed on `v1` when `v2` carries forward `v1`'s existing `bucket:` and effective
+  `namespace:`
 * Clean rollback: point new requests back to `orders.v1.charge` while `v1` is still running (with
-  shared `namespace:` protecting any retries that cross versions)
+  the carried-forward `namespace:` protecting any retries that cross versions)
 
 == Strategy 2: In-Place Cutover (Stop-Then-Start)
 
@@ -123,6 +127,31 @@ listener and a JetStream stream concurrently on the same subject (see Hard Edge 
 
 === Playbook
 
+. *Carry forward the old listener's idempotency `bucket:` and effective `namespace:` on the new
+  JetStream listener:* if the Service API listener used its default subject namespace
+  (`orders.charge`), set `namespace: 'orders.charge'` explicitly on the JetStream listener (or
+  match whatever explicit `namespace:` the Service API listener already used). Leaving the
+  JetStream listener on its default consumer-based namespace would miss KV records written before
+  the stop and allow retries to double-execute:
++
+[source,ruby]
+----
+class OrdersJetStreamListener
+  include Rubyists::Leopard::NatsApiServer
+
+  transport :jetstream
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'orders_idempotency',
+    namespace: 'orders.charge', # matches prior Service API effective namespace
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'orders.charge', durable: 'orders-charge' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+----
 . *Drain and stop* the Service API listener on `orders.charge` (confirm zero active core-NATS
   subscribers remain on that subject)
 . *Create the JetStream stream* capturing `orders.charge` and start the JetStream consumer
@@ -150,19 +179,23 @@ subscribers on that subject, and *both* the stream (`PubAck`) and the Service AP
   subject; use versioned subjects (Strategy 1) for zero downtime or stop-then-start (Strategy 2)
   when keeping the same subject
 
-=== 2. Idempotency Namespace Mismatch Across Versions
+=== 2. Idempotency Namespace Continuity Across Cutover
 
 By default, `IdempotencyMiddleware` namespaces keys by `subject` on Service API and by consumer
 `durable` name on JetStream so independent JetStream fan-out consumers (e.g. `billing` and `audit`)
 never collide in a shared bucket.
 
-* *Failure mode:* during a versioned `v1` -> `v2` rollout or rollback, if an ambiguous `v1` call
-  with `msg_id: 'charge-42'` is retried against `orders.v2.charge`, `v1` claims
-  `orders.v1.charge/charge-42` while `v2` claims `orders-v2-charge/charge-42` — both claims succeed
-  and the side effect executes twice even when both listeners share a KV bucket
-* *Mitigation:* pin retries to the original subject (`orders.v1.charge`) and/or pass the same
-  explicit `namespace:` (e.g. `namespace: 'orders.charge'`) and `bucket:` on both `v1` and `v2`
-  listeners while preserving the logical operation `msg_id:` across retries
+* *Failure modes:*
+  ** In a versioned `v1` -> `v2` rollout, changing `v1`'s namespace or letting `v2` default to its
+     consumer name causes retries of pre-rollout `v1` operations (`orders.v1.charge/<msg_id>`) to
+     miss existing KV records and execute a second time
+  ** In an in-place stop-then-start cutover on `orders.charge`, letting the new JetStream consumer
+     default to its durable name (`orders-charge/<msg_id>`) causes retries of operations completed
+     just before the stop (`orders.charge/<msg_id>`) to execute a second time
+* *Mitigation:* in both strategies, never change the old listener's namespace; carry forward its
+  existing `bucket:` and effective `namespace:` onto the new JetStream listener while preserving
+  the same operation `msg_id:` across retries (and pin retries to the original subject when
+  practical)
 
 === 3. Return Payload Contract (`PubAck` vs Handler Result)
 
@@ -287,7 +320,7 @@ is not preserved across workers.
 == Cutover Checklist
 
 * [ ] Decide strategy: versioned subject (preferred) vs in-place stop-then-start (never overlap Service API and JetStream on the same subject)
-* [ ] For versioned rollouts, pin retries to the original subject and/or share `IdempotencyMiddleware` `bucket:` and explicit `namespace:` across `v1` and `v2`
+* [ ] Carry forward the old listener's existing `IdempotencyMiddleware` `bucket:` and effective `namespace:` onto the new JetStream listener (without changing the old listener's namespace) and preserve the same operation `msg_id:` across retries (plus pin retries to the original subject during versioned rollouts where practical)
 * [ ] Confirm whether callers need `PubAck` (fire-and-forget) or handler results (`reply: true`)
 * [ ] Choose single-subject stream or verify stream-unique `msg_id` formatting for wildcard streams
 * [ ] Configure stream `retention`, `duplicate_window`, storage limits, and consumer `max_deliver` / `ack_wait`

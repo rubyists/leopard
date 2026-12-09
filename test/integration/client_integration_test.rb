@@ -217,33 +217,7 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
     assert_equal [true, :duplicate_subject_mismatch, :duplicate_subject_mismatch, 1], outcomes
   end
 
-  def test_versioned_migration_with_shared_namespace_deduplicates_cross_version_retry
-    executions = Queue.new
-    names = build_names
-    @buckets << names[:bucket]
-    summary = run_versioned_v1_to_v2_retry(names, executions)
-
-    assert_equal [:service_api, :jetstream, "op-#{names[:token]}"], summary
-    assert_no_extra_execution(executions)
-  end
-
-  def test_stop_then_start_in_place_cutover_transitions_after_cache_clear
-    names = build_names
-    transports = run_stop_then_start_cutover(new_client, names)
-
-    assert_equal %i[service_api jetstream], transports
-  end
-
   private
-
-  def run_stop_then_start_cutover(client, names)
-    worker = start_shared_ns_worker("#{names[:service]}V1", names, Queue.new, subject: names[:subject])
-    before = client.call(names[:subject], { step: 1 }).value!.transport
-    @workers.delete(worker)&.stop
-    create_stream(names)
-    client.clear_transport_cache!
-    [before, client.call(names[:subject], { step: 2 }).value!.transport]
-  end
 
   def run_precondition_calls(client, names)
     wrong_stream = client.call(names[:subject], { n: 1 }, expected_stream: 'WRONG_STREAM')
@@ -263,6 +237,57 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
   end
 
   def stream_messages(names) = @jetstream.stream_info(names[:stream]).state.messages
+end
+
+class ClientMigrationPatternsIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_versioned_migration_preserving_v1_namespace_deduplicates_cross_version_retry
+    executions = Queue.new
+    names = build_names
+    @buckets << names[:bucket]
+    summary = run_versioned_v1_to_v2_retry(names, executions)
+
+    assert_equal [:service_api, :jetstream, "op-#{names[:token]}"], summary
+    assert_no_extra_execution(executions)
+  end
+
+  def test_stop_then_start_in_place_cutover_preserves_pre_cutover_idempotency
+    executions = Queue.new
+    names = build_names
+    @buckets << names[:bucket]
+    summary = run_stop_then_start_cutover(new_client, names, executions)
+
+    assert_equal [:service_api, :jetstream, "op-#{names[:token]}"], summary
+    assert_no_extra_execution(executions)
+  end
+
+  private
+
+  def run_stop_then_start_cutover(client, names, executions)
+    msg_id = "op-#{names[:token]}"
+    before = run_pre_cutover_service_api(client, names, executions, msg_id)
+    boot_in_place_jetstream(names, executions)
+    client.clear_transport_cache!
+    after = client.call(names[:subject], { step: 1 }, msg_id:).value!.transport
+    [before, after, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
+  end
+
+  def run_pre_cutover_service_api(client, names, executions, msg_id)
+    worker = start_migration_worker("#{names[:service]}V1", names, executions, subject: names[:subject])
+    transport = client.call(names[:subject], { step: 1 }, msg_id:).value!.transport
+    @workers.delete(worker)&.stop
+    transport
+  end
+
+  def boot_in_place_jetstream(names, executions)
+    create_stream(names)
+    start_migration_worker("#{names[:service]}V2", names, executions, subject: names[:subject], namespace: names[:subject], jetstream: true)
+    wait_for_js_consumer(names)
+  end
 
   def run_versioned_v1_to_v2_retry(names, executions)
     v1_sub = "#{names[:subject]}.v1"
@@ -275,27 +300,28 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
   end
 
   def start_versioned_listeners(names, executions, v1_sub, v2_sub)
-    start_shared_ns_worker("#{names[:service]}Old", names, executions, subject: v1_sub)
+    start_migration_worker("#{names[:service]}Old", names, executions, subject: v1_sub)
     @jetstream.add_stream(name: names[:stream], subjects: [v2_sub])
     @streams << names[:stream]
-    start_shared_ns_worker("#{names[:service]}New", names, executions, subject: v2_sub, jetstream: true)
+    start_migration_worker("#{names[:service]}New", names, executions, subject: v2_sub, namespace: v1_sub, jetstream: true)
     wait_for_js_consumer(names)
   end
 
-  def start_shared_ns_worker(service_name, names, executions, subject:, jetstream: false)
-    klass = build_shared_ns_class(service_name, names, executions, subject:, jetstream:)
+  def start_migration_worker(service_name, names, executions, **)
+    klass = build_migration_class(service_name, names, executions, **)
     worker = klass.new
     worker.setup_worker(nats_url: NATS_URL, service_opts: { name: service_name, version: '1.0.0' })
     @workers << worker
     worker
   end
 
-  def build_shared_ns_class(service_name, names, executions, subject:, jetstream: false)
+  def build_migration_class(service_name, names, executions, **opts)
     klass = register_integration_service(service_name)
-    klass.transport :jetstream, fetch_timeout: 0.25 if jetstream
-    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], namespace: names[:subject], ttl: 60
-    opts = jetstream ? { subject:, durable: names[:durable] } : { subject: }
-    klass.endpoint(:events, **opts) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(ok: true) }
+    klass.transport :jetstream, fetch_timeout: 0.25 if opts[:jetstream]
+    idem_opts = { bucket: names[:bucket], ttl: 60, **(opts[:namespace] ? { namespace: opts[:namespace] } : {}) }
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, **idem_opts
+    ep_opts = opts[:jetstream] ? { subject: opts[:subject], durable: names[:durable] } : { subject: opts[:subject] }
+    klass.endpoint(:events, **ep_opts) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(ok: true) }
     klass
   end
 
@@ -310,7 +336,7 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
   def assert_no_extra_execution(queue)
     Timeout.timeout(0.6) { queue.pop }
 
-    flunk 'expected strictly one execution across v1/v2 retry'
+    flunk 'expected strictly one execution across cutover retry'
   rescue Timeout::Error
     nil
   end

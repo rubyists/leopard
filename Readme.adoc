@@ -216,7 +216,7 @@ end
 * Marks completion in the store strictly *before* `ack_sync` runs so a crash between `store.complete` and `ack_sync` replays the cached result without re-running the handler
 * Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
 * *Lease boundaries and external side effects:* a crash between a handler's side effect and `store.complete` leaves the key `in_progress` until `lease_ttl` expires, after which redelivery takes over and re-executes the handler; a handler that outlives `lease_ttl` can also be taken over while still running (its late `store.complete` is rejected by CAS). Size `lease_ttl` safely above max handler runtime, and guard external side effects with their own idempotency key or transactional coordination
-* *Namespaces and versioned migrations:* keys are namespaced by JetStream consumer durable name (or message `subject` on Service API) so independent fan-out consumers sharing a bucket never collide; when migrating across versioned subjects (`v1` -> `v2`), pin retries to the original subject or pass the same explicit `namespace:` and `bucket:` on both listeners so cross-version retries deduplicate safely
+* *Namespaces and migrations:* keys are namespaced by JetStream consumer durable name (or message `subject` on Service API) so independent fan-out consumers sharing a bucket never collide; when migrating from Service API to JetStream (versioned or in-place), carry forward the old listener's existing `bucket:` and effective `namespace:` onto the new JetStream listener so retries of pre-cutover operations still hit existing KV records
 * Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
 
 == Client (`Rubyists::Leopard::Client`)
@@ -274,13 +274,15 @@ link:documents/migrating-service_api-to-jetstream.adoc[Migrating Endpoints from 
 for the full playbook, hard edges, and soft edges):
 
 * **Versioned subjects (recommended, zero-downtime):** create the JetStream stream and deploy the
-  JetStream consumer on a new subject version (for example, `orders.v2.charge`), pin in-flight
-  retries to the original subject or share `IdempotencyMiddleware` `bucket:` and explicit
-  `namespace:` across `v1` and `v2`, roll callers to `v2`, then drain and retire `orders.v1.charge`
-* **In-place stop-then-start (same subject):** stop the Service API listener before creating the
-  JetStream stream (running both on the same subject races on the reply inbox between `PubAck` and
-  Service API replies), start the JetStream consumer, and refresh long-lived clients via deploy,
-  short `resolution_ttl:`, or `client.clear_transport_cache!`
+  JetStream consumer on a new subject version (for example, `orders.v2.charge`) carrying forward
+  `v1`'s existing `IdempotencyMiddleware` `bucket:` and effective `namespace:` (without changing
+  `v1`), pin in-flight retries to the original subject where practical, roll callers to `v2`, then
+  drain and retire `orders.v1.charge`
+* **In-place stop-then-start (same subject):** configure the new JetStream consumer with the old
+  Service API listener's existing `bucket:` and effective `namespace:`, stop the Service API
+  listener before creating the JetStream stream (running both on the same subject races on the
+  reply inbox between `PubAck` and Service API replies), start the JetStream consumer, and refresh
+  long-lived clients via deploy, short `resolution_ttl:`, or `client.clear_transport_cache!`
 
 Each Leopard `instances:` worker creates its own pull subscription loop, so JetStream consumers
 scale with the same process-local concurrency model as the rest of the framework.
