@@ -1,0 +1,280 @@
+= Migrating Endpoints from Service API to JetStream
+:toc: macro
+:toclevels: 2
+
+toc::[]
+
+== Overview
+
+`Rubyists::Leopard::Client` resolves a subject's transport (`:service_api` vs `:jetstream`) once
+per subject in `transport: :auto` mode and caches the result rather than guessing or rewriting
+transports mid-flight. That keeps the runtime path small, predictable, and fail-closed during
+JetStream outages, while relying on standard operational cutover techniques to move endpoints
+safely between transports.
+
+This guide covers the two recommended migration strategies along with the *hard edges* (correctness
+and data-safety invariants you must uphold) and *soft edges* (operational behavior shifts to plan
+for).
+
+== Strategy 1: Versioned Subjects (Recommended)
+
+Moving to a new subject version provides zero downtime, zero dual-delivery overlap, and instant
+rollback without any client cache invalidation window.
+
+=== Playbook
+
+. *Provision the JetStream stream* on a new subject version (for example, `orders.v2.charge`) with
+  an appropriate `duplicate_window` and retention policy (`workqueue` or `limits`)
+. *Deploy the JetStream listener* with `transport :jetstream`, an explicit `durable:` consumer
+  name, and `IdempotencyMiddleware`:
++
+[source,ruby]
+----
+class OrdersV2Listener
+  include Rubyists::Leopard::NatsApiServer
+
+  transport :jetstream
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'orders_idempotency',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'orders.v2.charge', durable: 'orders-v2-charge' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+----
+. *Roll callers over* to `orders.v2.charge`:
+  * Clients using `transport: :auto` discover `:jetstream` automatically on the first call to
+    `orders.v2.charge` (or set `transport: :jetstream` explicitly)
+  * If callers expect a handler return payload rather than a `PubAck`, opt into durable KV replies
+    with `reply: true` (or `reply: { bucket:, ttl: }`)
+. *Drain and retire `orders.v1.charge`*: watch Service API traffic drop to zero on `v1`, wait for
+  in-flight requests to finish, and shut down the old Service API listener
+
+=== Why Prefer Versioned Subjects
+
+* Zero overlap between core-NATS Service API subscribers and the JetStream stream
+* No client transport cache staleness or `resolution_ttl:` tuning required
+* Clean rollback: point callers back to `orders.v1.charge` while `v1` is still running
+
+== Strategy 2: In-Place Cutover (Same Subject)
+
+When callers cannot change subjects (for example, external publishers pinned to `orders.charge`),
+choose between a brief stop-then-start cutover or an overlapping rolling cutover.
+
+=== Option 2A: Stop-Then-Start (Brief Maintenance Window)
+
+. Stop the Service API listener on `orders.charge`
+. Create the JetStream stream capturing `orders.charge` and start the JetStream consumer
+. Refresh long-lived clients (rolling deploy, `client.clear_transport_cache!`, or a temporary
+  `resolution_ttl:`) so cached `:service_api` entries re-probe and pick up `:jetstream`
+
+=== Option 2B: Overlapping Zero-Gap Cutover
+
+If the old Service API listener must stay running while the JetStream stream and consumer come
+online, both listeners *will* receive every publish during the overlap window. Prevent duplicate
+side effects by sharing both the idempotency KV bucket and an explicit `namespace:`:
+
+[source,ruby]
+----
+# Old Service API listener (deploy this update before creating the stream)
+class OrdersLegacyListener
+  include Rubyists::Leopard::NatsApiServer
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'orders_idempotency',
+    namespace: 'orders.charge',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'orders.charge' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+
+# New JetStream listener (shares bucket AND namespace with OrdersLegacyListener)
+class OrdersJetStreamListener
+  include Rubyists::Leopard::NatsApiServer
+
+  transport :jetstream
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'orders_idempotency',
+    namespace: 'orders.charge',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'orders.charge', durable: 'orders-charge' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+----
+
+Cutover sequence:
+
+. Roll out the shared `IdempotencyMiddleware` (`bucket:` + explicit `namespace:`) on the Service
+  API listener and confirm every caller sends `Nats-Msg-Id` (`Leopard::Client` attaches it
+  automatically)
+. Create the JetStream stream for `orders.charge` and start the JetStream consumer
+. Transition long-lived clients to `:jetstream` (deploy with `transport: :jetstream`, use a short
+  `resolution_ttl:` during the migration window, or invoke `client.clear_transport_cache!`)
+. Drain and stop the old Service API listener once all callers are on `:jetstream`
+
+== Hard Edges
+
+These are strict NATS and Leopard invariants. Ignoring them can cause double execution, silently
+dropped work, or broken caller expectations.
+
+=== 1. Dual Delivery During Core-NATS + JetStream Overlap
+
+In NATS, a JetStream stream captures matching publishes *in addition to* any active core-NATS
+subscribers (including Service API endpoints). While both are active on `orders.charge`, a single
+publish hits *both* the Service API worker and the JetStream stream.
+
+* *Mitigation:* use versioned subjects (Strategy 1) to eliminate overlap altogether, or enforce a
+  shared idempotency `bucket:` and explicit `namespace:` on both listeners (Option 2B)
+
+=== 2. Idempotency Namespace Mismatch
+
+By default, `IdempotencyMiddleware` namespaces keys by `subject` on Service API and by consumer
+`durable` name on JetStream so independent JetStream fan-out consumers (e.g. `billing` and `audit`)
+never collide in a shared bucket.
+
+* *Failure mode:* if an overlapping Service API listener and JetStream consumer share a bucket
+  without an explicit `namespace:`, Service API claims `orders.charge/<msg_id>` while JetStream
+  claims `orders-charge/<msg_id>` — both claims succeed and the handler runs twice
+* *Mitigation:* pass `namespace: 'orders.charge'` explicitly on both listeners whenever they run
+  concurrently on the same subject
+
+=== 3. Return Payload Contract (`PubAck` vs Handler Result)
+
+* Service API returns the handler's decoded reply payload in `response.data`
+* JetStream returns `PubAck` metadata (`{ stream:, seq:, duplicate:, msg_id: }`) in `response.data`
+  by default
+* *Mitigation:* if callers need the handler's actual result over JetStream, pass `reply: true` (or
+  `reply: { bucket:, ttl: }`) and configure a reply KV bucket; see
+  `documents/decisions/accepted/deterministic-reply-key-and-core-nats-notify.adoc`
+
+=== 4. Stream-Scoped `Nats-Msg-Id` Deduplication
+
+NATS JetStream deduplicates `Nats-Msg-Id` across the *entire stream*, not per subject.
+
+* *Failure mode:* reusing `msg_id: 'order-42'` on both `orders.charge` and `orders.ship` inside one
+  wildcard stream (`orders.*`) causes JetStream to discard the second publish and return
+  `PubAck(duplicate: true)` pointing at the first message's sequence
+* *Leopard safeguard:* `Client::PubAckVerifier` detects retained cross-subject duplicates via
+  `js.get_msg` and fails fast with `Failure(code: :duplicate_subject_mismatch)`. On a multi-subject
+  `workqueue` stream where the first message was already acknowledged and deleted, JetStream no
+  longer retains its subject, so Leopard fails closed with
+  `Failure(code: :duplicate_subject_unverified)` rather than returning a false `Success`
+* *Mitigation:* prefer one stream per concrete subject (`subjects: ['orders.charge']`) where
+  practical, or include the operation/subject in caller-supplied `msg_id`s (e.g. `charge:order-42`,
+  `ship:order-42`) on shared wildcard streams
+
+=== 5. JetStream Publish Preconditions (`Nats-Expected-*`)
+
+Options like `expected_stream:`, `expected_last_msg_id:`, `expected_last_sequence:`, and
+`expected_last_subject_sequence:` are translated and enforced on `:jetstream` dispatches
+(`js.publish`). A client still holding a cached `:service_api` entry sends a core-NATS request
+without JetStream expectation headers.
+
+* *Mitigation:* ensure clients have resolved `:jetstream` (via versioned subject, explicit
+  `transport: :jetstream`, or cache refresh) before relying on JetStream preconditions
+
+=== 6. Idempotency Lease Boundaries vs External Side Effects
+
+`IdempotencyMiddleware` marks a key `completed` strictly *before* `ack_sync`, eliminating
+re-execution on crashes between `store.complete` and `ack_sync`. However:
+
+* A crash *after* an external side effect (e.g. charging a payment gateway) but *before*
+  `store.complete` leaves the claim `in_progress` until `lease_ttl` expires, after which redelivery
+  takes over and re-executes the handler
+* A slow handler that outlives `lease_ttl` can also be taken over while still running (its late
+  `store.complete` is rejected via CAS)
+* *Mitigation:* size `lease_ttl` comfortably above maximum handler duration (aligned with consumer
+  `ack_wait` and `in_progress_interval`), and pass an idempotency key to external APIs or wrap
+  database writes transactionally
+
+=== 7. Fail-Closed Probing on JetStream Outages and Non-JetStream Brokers
+
+In `transport: :auto` mode, `TransportResolver` only selects `:service_api` when live JetStream
+explicitly returns `NATS::JetStream::Error::NotFound`. Outages (`ServiceUnavailable`,
+`NoRespondersError`, `Timeout`) fail closed as `:transport_error` and leave the subject uncached so
+JetStream traffic is never misrouted to `:service_api`.
+
+* *Mitigation:* if a client connects to a core-NATS-only broker with JetStream disabled, initialize
+  it with `transport: :service_api` explicitly
+
+== Soft Edges
+
+These are behavioral and operational differences that will not corrupt data by themselves, but can
+surprise teams if not accounted for during rollout.
+
+=== 1. Persistent Transport Caching on Long-Lived Clients
+
+By default (`resolution_ttl: nil`), `Client` caches `subject -> transport` for the lifetime of the
+instance. Creating a stream underneath an already-warmed `:service_api` client will not switch that
+client automatically.
+
+* *Options:* use versioned subjects (no cache staleness), configure a temporary `resolution_ttl:`
+  (e.g. `resolution_ttl: 30`) during an in-place migration window, call `client.clear_transport_cache!`,
+  or perform a rolling client restart
+
+=== 2. Failure & Retry Semantics Shift
+
+* *Service API:* returning `Failure(...)` from a handler immediately returns a `Failure(ErrorResponse)`
+  to the caller with no broker-side retry
+* *JetStream:* returning `Failure(...)` triggers `nak` (redelivery according to consumer `nak_delay`
+  and `max_deliver`), while raising an unhandled exception triggers `term` (no further redelivery,
+  and writes a terminal error envelope to KV when `reply: true` is active)
+* *Guidance:* audit handlers before cutover so permanent validation errors raise or are handled
+  explicitly rather than looping through `max_deliver` retries on JetStream, and configure
+  `max_deliver` + dead-letter advisories on JetStream consumers
+
+=== 3. Latency, Throughput & Reply KV Footprint
+
+* Standard JetStream publishes add disk/Raft persistence latency compared to in-memory Service API
+  request/reply
+* Opt-in durable replies (`reply: true`) write the reply envelope to NATS KV before `ack_sync` and
+  wake the caller via a targeted core-NATS inbox publish (zero KV watchers, `O(R)` deliveries;
+  empirical numbers are in `documents/decisions/data/client_id_vs_subject_md.adoc`)
+* Size `reply_ttl` (default `300s`) and KV bucket storage limits (`max_bytes`) for peak reply volume
+  and retry windows
+
+=== 4. Concurrency and Message Ordering
+
+Leopard scales JetStream pull consumers across `instances:` workers (`batch: 1` default). Multiple
+workers pulling from the same durable consumer process messages concurrently, so strict FIFO order
+is not preserved across workers.
+
+* *Guidance:* if an endpoint requires strict ordering, run a single consumer with
+  `max_ack_pending: 1` or shard subjects by entity key
+
+=== 5. Consumer Naming and `duplicate_window` Sizing
+
+* Set explicit `durable:` names on production JetStream endpoints so consumer names remain stable
+  across refactors and easy to inspect with `nats consumer info`
+* Size the stream's `duplicate_window` (default `2m` in NATS) to exceed your client retry budget
+  and Kubernetes pod-restart recovery time, while keeping memory overhead bounded at high publish
+  rates
+
+=== 6. Rollback and Stream Deletion
+
+* With versioned subjects, rolling back is safe and instant as long as the `v1` Service API
+  listener remains deployed during the soak period
+* With an in-place cutover, deleting a JetStream stream permanently destroys any unacknowledged
+  messages still in that stream; always drain consumer `num_pending` and `num_ack_pending` to `0`
+  before deleting a stream
+
+== Cutover Checklist
+
+* [ ] Decide strategy: versioned subject (preferred) vs in-place cutover
+* [ ] Confirm whether callers need `PubAck` (fire-and-forget) or handler results (`reply: true`)
+* [ ] Choose single-subject stream or verify stream-unique `msg_id` formatting for wildcard streams
+* [ ] Configure stream `retention`, `duplicate_window`, storage limits, and consumer `max_deliver` / `ack_wait`
+* [ ] Audit handler `Failure` vs exception behavior for `nak` vs `term` semantics
+* [ ] Size `IdempotencyMiddleware` `ttl` and `lease_ttl` (and set shared `namespace:` + `bucket:` if overlapping in-place)
+* [ ] Verify client rollout plan (`orders.v2.*`, explicit `transport: :jetstream`, `resolution_ttl:`, or rolling restart)
+* [ ] Monitor consumer lag (`num_pending`), redeliveries (`num_redelivered`), and idempotency KV size during soak before retiring the Service API listener

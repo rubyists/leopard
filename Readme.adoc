@@ -269,7 +269,9 @@ end
 === Migrating Endpoints Between Service API and JetStream
 
 `Client` resolves a subject's transport once and caches it rather than trying to guess or rewrite
-transports mid-flight. Use one of these operational patterns when migrating an endpoint:
+transports mid-flight. Use one of these operational patterns when migrating an endpoint (see
+link:documents/migrating-service_api-to-jetstream.adoc[Migrating Endpoints from Service API to JetStream]
+for the full playbook, hard edges, and soft edges):
 
 * **Versioned subjects (recommended, zero-downtime, zero overlap):** create the JetStream stream
   and deploy the JetStream consumer on a new subject version (for example, `orders.v2.charge`),
