@@ -162,14 +162,18 @@ class IdempotencyMiddlewareTest < Minitest::Test
     assert_equal [1, [Success('once'), Success('once')]], [calls, results]
   end
 
-  def test_replay_restores_only_changed_response_headers_without_leaking_caller_headers
+  def test_replay_restores_only_allowlisted_response_headers_without_leaking_caller_or_arbitrary_headers
     calls, r1, r2, w2 = run_codec_header_replay
-    cached_headers = @store.records['op-1'][:value]['headers']
+    expected_cached = {
+      'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip',
+      'Leopard-Proto-Type' => 'google.protobuf.Timestamp'
+    }
 
     assert_equal [1, Success("\x08\x96\x01".b), Success("\x08\x96\x01".b)], [calls, r1, r2]
-    assert_equal({ 'Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Codec-Reply' => 'v1' }, cached_headers)
-    assert_equal ['google.protobuf.Timestamp', 'v1', 'Bearer BOB', 't2', '_INBOX.podB.2'],
-      w2.headers.values_at('Leopard-Proto-Type', 'X-Codec-Reply', 'Authorization', 'traceparent', 'Leopard-Notify-Subject')
+    assert_equal expected_cached, @store.records['op-1'][:value]['headers']
+    assert_equal ['google.protobuf.Timestamp', 'gzip', 'Bearer BOB', 't2', '_INBOX.podB.2', nil, nil],
+      w2.headers.values_at('Leopard-Proto-Type', 'Content-Encoding', 'Authorization', 'traceparent',
+        'Leopard-Notify-Subject', 'Set-Cookie', 'X-Debug')
   end
 
   private
@@ -179,7 +183,8 @@ class IdempotencyMiddlewareTest < Minitest::Test
     wrappers = [codec_wrapper('op-1', '_INBOX.podA.1', 'Bearer ALICE', 't1'), codec_wrapper('op-1', '_INBOX.podB.2', 'Bearer BOB', 't2')]
     app = build_middleware do |w|
       calls += 1
-      w.headers.merge!('Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Codec-Reply' => 'v1')
+      w.headers.merge!('Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'Content-Encoding' => 'gzip',
+        'Set-Cookie' => 'session=ALICE', 'X-Debug' => '1')
       Success("\x08\x96\x01".b)
     end
     r1, r2 = wrappers.map { |w| app.call(w) }

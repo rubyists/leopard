@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require_relative 'errors'
-require_relative 'idempotency/response_headers'
 require_relative 'idempotency/stores/nats_kv'
 require_relative 'middleware'
 
@@ -168,7 +167,7 @@ module Rubyists
       #
       # @return [Dry::Monads::Success]
       def replay_completed(wrapper, record)
-        Idempotency::ResponseHeaders.restore(headers_for(wrapper), record['headers'])
+        restore_response_headers(wrapper, record['headers'])
         Success(record['result'])
       end
 
@@ -181,13 +180,8 @@ module Rubyists
       #
       # @return [Dry::Monads::Result]
       def execute_owned(store, key, token, wrapper)
-        before = Idempotency::ResponseHeaders.snapshot(headers_for(wrapper))
         res = invoke_handler(store, key, token, wrapper)
-        if res.is_a?(Dry::Monads::Success)
-          store.complete(key, completed_record(res.value!, wrapper, before), token:)
-        else
-          store.release(key, token:)
-        end
+        res.is_a?(Dry::Monads::Success) ? store.complete(key, completed_record(res.value!, wrapper), token:) : store.release(key, token:)
         res
       end
 
@@ -218,16 +212,30 @@ module Rubyists
       # @return [Hash]
       def in_progress_record = @clock.call.then { |t| { 'status' => 'in_progress', 'claimed_at' => t, 'expires_at' => t + @lease_ttl } }
 
-      # Builds a `completed` record payload carrying the handler result and any added/changed response headers for replay.
+      # Builds a `completed` record payload carrying the handler result and allowlisted safe response headers for replay.
       #
       # @param value [Object] Handler `Success` payload.
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message carrying outbound response headers.
-      # @param before [Hash, nil] Snapshot of inbound headers captured before invoking downstream middleware.
       #
       # @return [Hash]
-      def completed_record(value, wrapper, before)
-        hdrs = Idempotency::ResponseHeaders.changed(before, headers_for(wrapper))
-        { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **(hdrs.empty? ? {} : { 'headers' => hdrs }) }
+      def completed_record(value, wrapper)
+        raw_hdrs = headers_for(wrapper)
+        hdrs = raw_hdrs ? { 'headers' => Middleware.filter_safe_response_headers(raw_hdrs) } : {}
+        { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **hdrs }
+      end
+
+      # Replaces allowlisted response headers on `wrapper` with the cached ones, leaving all other headers untouched.
+      #
+      # @param wrapper [Object] Wrapped message for the replayed delivery.
+      # @param cached_headers [Hash, nil] Cached allowlisted response headers.
+      #
+      # @return [void]
+      def restore_response_headers(wrapper, cached_headers)
+        hdrs = headers_for(wrapper)
+        return unless hdrs && cached_headers.is_a?(Hash)
+
+        hdrs.delete_if { |name, _| Middleware.safe_response_header?(name) }
+        cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k) }
       end
 
       # Validates the configured missing-key policy.

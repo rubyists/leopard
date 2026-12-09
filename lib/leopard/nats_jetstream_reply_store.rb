@@ -234,14 +234,13 @@ module Rubyists
         nil
       end
 
-      # Returns non-internal headers carried on `wrapper` for inclusion in the reply envelope.
+      # Returns allowlisted safe response/codec headers carried on `wrapper` for inclusion in the reply envelope.
       #
       # @param wrapper [MessageWrapper] Wrapped message.
       #
       # @return [Hash{String => String}]
       def reply_headers_for(wrapper)
-        headers = wrapper.respond_to?(:headers) ? wrapper.headers.to_h : {}
-        headers.reject { |name, _| Middleware.internal_header?(name) }
+        Middleware.filter_safe_response_headers(wrapper.respond_to?(:headers) ? wrapper.headers.to_h : nil)
       end
 
       # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.

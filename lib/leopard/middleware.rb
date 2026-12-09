@@ -35,6 +35,12 @@ module Rubyists
       # Lowercase prefixes for per-request NATS and Leopard transport headers excluded from reply envelopes and caches.
       INTERNAL_HEADER_PREFIXES = %w[nats- leopard-reply- leopard-notify-].freeze
 
+      # Lowercase exact names of payload-decoding response headers safe to persist in NATS KV stores.
+      SAFE_RESPONSE_HEADERS = %w[content-type content-encoding].freeze
+
+      # Lowercase prefix for Leopard-owned codec/schema metadata headers safe to persist in NATS KV stores.
+      SAFE_RESPONSE_HEADER_PREFIX = 'leopard-'
+
       # @!attribute [r] app
       #
       #   @return [#call] Next application or middleware in the stack.
@@ -72,6 +78,30 @@ module Rubyists
       #
       # @return [Boolean]
       def self.internal_header?(name) = INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.downcase.start_with?(prefix) }
+
+      # Reports case-insensitively whether `name` is an allowlisted response/codec header safe to persist in NATS KV.
+      #
+      # Permits `Content-Type`, `Content-Encoding`, and non-transport `Leopard-*` headers (such as
+      # `Leopard-Proto-Type`), rejecting transport headers and all caller/arbitrary headers.
+      #
+      # @param name [String, Symbol] Header name to inspect.
+      #
+      # @return [Boolean]
+      def self.safe_response_header?(name)
+        lower = name.to_s.downcase
+        !internal_header?(lower) && (SAFE_RESPONSE_HEADERS.include?(lower) || lower.start_with?(SAFE_RESPONSE_HEADER_PREFIX))
+      end
+
+      # Returns a new hash containing only allowlisted response/codec headers from `headers`.
+      #
+      # @param headers [Hash, nil] Source headers hash.
+      #
+      # @return [Hash{String => Object}]
+      def self.filter_safe_response_headers(headers)
+        return {} unless headers.is_a?(Hash)
+
+        headers.each_with_object({}) { |(k, v), acc| acc[k.to_s] = v if safe_response_header?(k) }
+      end
 
       # Initializes a middleware wrapping `app` with optional positional hash and/or keyword options.
       #
