@@ -149,4 +149,15 @@ class ClientReplyCodecTest < Minitest::Test
     assert_equal 3, [k1, k2, k3].uniq.size
     assert_equal 'a.b.c', k1
   end
+
+  def test_reply_key_reserves_hash_prefix_for_invalid_subjects
+    invalid = 'orders:v1'
+    digest = Digest::SHA256.hexdigest(invalid)
+    k1 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for(invalid, 'm1')
+    k2 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for(digest, 'm1')
+    k3 = Rubyists::Leopard::Client::ReplyCodec.reply_key_for("h_#{digest}", 'm1')
+
+    assert_equal 3, [k1, k2, k3].uniq.size
+    assert_equal ["h_#{digest}.m1", "#{digest}.m1"], [k1, k2]
+  end
 end

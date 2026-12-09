@@ -62,15 +62,15 @@ module Rubyists
           transport
         end
 
-        # Verifies that `expected_stream` captures `subject` on JetStream and updates the cache if confirmed.
+        # Verifies that JetStream captures `subject` (optionally matching `expected_stream`) and updates the cache.
         #
         # @param subject [String] Subject to verify.
-        # @param expected_stream [String] Stream name reported by a candidate PubAck.
+        # @param expected_stream [String, nil] Optional stream name reported by a candidate PubAck.
         #
-        # @return [Boolean] `true` if JetStream confirmed `expected_stream` captures `subject`.
-        def confirm_jetstream(subject, expected_stream:)
+        # @return [Boolean] `true` if JetStream confirmed a matching stream captures `subject`.
+        def confirm_jetstream(subject, expected_stream: nil)
           stream = jetstream_client.find_stream_name_by_subject(subject)
-          return false unless stream == expected_stream
+          return false if expected_stream && stream != expected_stream
 
           update(subject, :jetstream, reason: "captured by stream #{stream}")
           true

@@ -133,9 +133,9 @@ All scenarios below were executed live against NATS JetStream (`2.11.6`):
 | *0 / 5 recovered (0%)* — deadlocks until JetStream's 2-minute `duplicate_window` expires because worker writes `<pod_a>.<msg_id>` while Pod B watches `<pod_b>.<msg_id>`
 | *5 / 5 recovered (100%)* — JetStream returns `PubAck.duplicate == true`, Pod B polls `<subject>.<msg_id>` until ready (5 stream msgs, 5 handler executions)
 
-| Cross-subject reuse of the same `msg_id` from one client (`order-42` on `sub1` then `sub2` sharing a reply bucket)
+| Cross-subject reuse of the same `msg_id` across separate streams sharing a reply bucket (`order-42` on `sub1` then `sub2`)
 | *Data loss / overwrite* — `sub2` overwrote `shared.order-42` (`from_sub1` lost, only `from_sub2` remained)
-| *100% isolated* — `sub1.order-42` (`from_sub1`) and `sub2.order-42` (`from_sub2`) preserved independently
+| *100% isolated in KV* — `sub1.order-42` (`from_sub1`) and `sub2.order-42` (`from_sub2`) preserved independently (note: NATS JetStream deduplicates `Nats-Msg-Id` per stream, so subjects sharing one wildcard stream require stream-unique `msg_id`s; Leopard detects retained cross-subject duplicates and fails fast with `:duplicate_subject_mismatch`)
 
 | Stateless `fetch_reply` from a different pod (caller knows only `subject` and `msg_id`)
 | *Fails* — requires persisting and passing Pod A's `client_id` out-of-band
@@ -153,4 +153,4 @@ All scenarios below were executed live against NATS JetStream (`2.11.6`):
 == Summary
 
 * *Speed*: Strategy C matches Strategy A's `1.0x` per-pod delivery isolation and sub-millisecond single-client latency while eliminating all server-side KV consumers (`0` vs `P * B`) and avoiding Strategy B's `O(P * R)` fan-out collapse
-* *Accuracy*: `<client_id>.<msg_id>` fails both Kubernetes pod-death recovery inside JetStream's `duplicate_window` (0/5 recovered) and cross-subject `msg_id` isolation (silent overwrite); `<subject>.<msg_id>` + core-NATS notify achieves 100% accuracy across all tested failure modes
+* *Accuracy*: `<client_id>.<msg_id>` fails both Kubernetes pod-death recovery inside JetStream's `duplicate_window` (0/5 recovered) and cross-subject KV key isolation across separate streams (silent overwrite); `<subject>.<msg_id>` + core-NATS notify achieves 100% accuracy across all tested failure modes, while stream-scoped `Nats-Msg-Id` collisions within a single wildcard stream still require stream-unique `msg_id`s (and are caught with `:duplicate_subject_mismatch` when the original message is retained)

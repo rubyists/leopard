@@ -77,10 +77,8 @@ module Rubyists
         #
         # @return [Dry::Monads::Result]
         def handle_dispatch_error(request, error, try)
-          terminal = Wire.terminal_dispatch_failure(request, error)
-          return terminal if terminal
-
-          retry_or_fail(request, error.is_a?(NATS::Timeout) ? :timeout : :transport_error, error, try + 1)
+          Wire.terminal_dispatch_failure(request, error) ||
+            retry_or_fail(request, error.is_a?(NATS::Timeout) ? :timeout : :transport_error, error, try + 1)
         end
 
         # Publishes to JetStream, translating expectation options to headers and handling zero-gap cutovers in `:auto` mode.
@@ -89,8 +87,7 @@ module Rubyists
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_jetstream(request)
-          spec = request.options&.[](:_reply)
-          return publish_jetstream_request(request) unless spec && @reply_watcher
+          return publish_jetstream_request(request) unless (spec = request.options&.[](:_reply)) && @reply_watcher
 
           @reply_watcher.with_reply(request, spec) { publish_jetstream_request(request) }
         end
@@ -105,7 +102,7 @@ module Rubyists
           return dispatch_jetstream_auto(request, headers) if @mode == :auto && extra.empty? && @client.respond_to?(:request)
 
           opts = { header: headers, timeout: request.timeout, **extra }
-          Wire.pub_ack_success(request, @client.jetstream.publish(request.subject, Wire.serialize(request.payload), **opts))
+          Wire.finalize_pub_ack(@client, request, @client.jetstream.publish(request.subject, Wire.serialize(request.payload), **opts))
         end
 
         # Sends a raw NATS request for `:auto` JetStream calls so non-PubAck Service API cutover replies are normalized cleanly.
@@ -131,9 +128,9 @@ module Rubyists
           reply_headers = msg.header.to_h
           return normalize_service_api_cutover(request, msg, reply_headers) if Wire.service_error?(reply_headers)
 
-          body = Wire.parse_data(msg.data)
+          body = Wire.parse_data(msg.data, headers: reply_headers)
           raise Wire.build_api_error(body) if Wire.jetstream_error_payload?(body, reply_headers)
-          return Wire.pub_ack_success(request, Wire.build_pub_ack(body)) if Wire.pub_ack_payload?(body, reply_headers)
+          return Wire.finalize_pub_ack(@client, request, Wire.build_pub_ack(body)) if Wire.pub_ack_payload?(body, reply_headers)
 
           normalize_service_api_cutover(request, msg, reply_headers, body)
         end
@@ -154,18 +151,19 @@ module Rubyists
           Wire.success_response(request, data: body.nil? ? Wire.parse_data(msg.data, headers:) : body, headers:, raw: msg)
         end
 
-        # Sends a Service API request/reply call and decodes normal, error, or zero-gap PubAck replies.
+        # Sends a Service API request/reply call and decodes normal, error, or zero-gap JetStream cutover replies.
         #
         # @param request [Request] Outbound Service API request.
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_service_api(request)
-          msg = @client.request(request.subject, Wire.serialize(request.payload), header: request.headers, timeout: request.timeout)
+          outbound_headers = @mode == :auto ? Wire.jetstream_publish_args(request).first : request.headers
+          msg = @client.request(request.subject, Wire.serialize(request.payload), header: outbound_headers, timeout: request.timeout)
           headers = msg.header.to_h
           Wire.service_error?(headers) ? Wire.service_error_failure(request, msg, headers) : decode_service_api_reply(request, msg, headers)
         end
 
-        # Decodes a non-error Service API reply, normalizing confirmed JetStream PubAcks on zero-gap cutover.
+        # Decodes a non-error Service API reply, normalizing confirmed JetStream PubAcks or API errors on zero-gap cutover.
         #
         # @param request [Request] Outbound request.
         # @param msg [NATS::Msg] Reply message.
@@ -174,11 +172,28 @@ module Rubyists
         # @return [Dry::Monads::Result]
         def decode_service_api_reply(request, msg, headers)
           body = Wire.parse_data(msg.data, headers:)
+          raise_cutover_api_error!(request, body, headers)
           return Wire.success_response(request, data: body, headers:, raw: msg) unless confirmed_cutover?(request, body, headers)
 
           request.transport = :jetstream
-          ack = Wire.pub_ack_success(request, Wire.build_pub_ack(body))
+          ack = Wire.finalize_pub_ack(@client, request, Wire.build_pub_ack(body))
+          return ack if ack.failure?
+
           (spec = request.options&.[](:_reply)) && @reply_watcher ? @reply_watcher.poll(request, spec) : ack
+        end
+
+        # Raises a JetStream `APIError` and updates the cache when a cached `:service_api` call hits a JetStream error after cutover.
+        #
+        # @param request [Request] Outbound request.
+        # @param body [Object] Decoded reply body.
+        # @param headers [Hash] Reply headers.
+        #
+        # @return [void]
+        def raise_cutover_api_error!(request, body, headers)
+          return unless @mode == :auto && Wire.jetstream_error_payload?(body, headers) && @resolver&.confirm_jetstream(request.subject)
+
+          request.transport = :jetstream
+          raise Wire.build_api_error(body)
         end
 
         # Reports whether a Service API reply is a confirmed JetStream PubAck during an `:auto` cutover.

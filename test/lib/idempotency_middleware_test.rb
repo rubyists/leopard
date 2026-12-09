@@ -62,8 +62,8 @@ module IdempotencyMiddlewareTestHelpers
     Rubyists::Leopard::IdempotencyMiddleware.new(handler, store: @store, clock: @clock, **)
   end
 
-  def build_wrapper(msg_id:, data: 'payload', metadata: nil)
-    Struct.new(:msg_id, :data, :metadata, :raw).new(msg_id, data, metadata, Object.new)
+  def build_wrapper(msg_id:, data: 'payload', metadata: nil, raw: Object.new)
+    Struct.new(:msg_id, :data, :metadata, :raw).new(msg_id, data, metadata, raw)
   end
 
   def build_processor_with_store(store)
@@ -147,6 +147,18 @@ class IdempotencyMiddlewareTest < Minitest::Test
   def test_validates_configuration_options
     assert_raises(Rubyists::Leopard::ConfigurationError) { build_middleware(on_missing_key: :bad) { :ok } }
     assert_raises(Rubyists::Leopard::ConfigurationError) { build_middleware(lease_ttl: 0) { :ok } }
+  end
+
+  def test_default_derived_jetstream_durable_shares_subject_namespace_with_service_api
+    calls = 0
+    raw = Struct.new(:subject).new('orders.charge')
+    derived = Rubyists::Leopard::NatsJetstreamEndpoint.derive_durable_name('orders.charge')
+    app = build_middleware { |_| (calls += 1) && Success('once') }
+    meta = Struct.new(:consumer).new(derived)
+
+    results = [nil, meta].map { |m| app.call(build_wrapper(msg_id: 'cut-1', metadata: m, raw:)) }
+
+    assert_equal [1, [Success('once'), Success('once')]], [calls, results]
   end
 end
 

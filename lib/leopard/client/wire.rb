@@ -86,9 +86,7 @@ module Rubyists
         # @param headers [Hash] Response headers.
         #
         # @return [Boolean]
-        def service_error?(headers)
-          headers.key?(ERROR_HEADER) || headers.key?(ERROR_CODE_HEADER)
-        end
+        def service_error?(headers) = headers.key?(ERROR_HEADER) || headers.key?(ERROR_CODE_HEADER)
 
         # Reports whether a decoded reply matches a JetStream `PubAck` JSON object.
         #
@@ -97,9 +95,8 @@ module Rubyists
         #
         # @return [Boolean]
         def pub_ack_payload?(body, headers)
-          return false unless headers.empty? && body.is_a?(Hash)
-
-          body['stream'].is_a?(String) && body['seq'].is_a?(Integer) && (body.keys - PUB_ACK_KEYS).empty?
+          headers.empty? && body.is_a?(Hash) && body['stream'].is_a?(String) &&
+            body['seq'].is_a?(Integer) && (body.keys - PUB_ACK_KEYS).empty?
         end
 
         # Reports whether a decoded reply is a JetStream API error payload.
@@ -109,7 +106,7 @@ module Rubyists
         #
         # @return [Boolean]
         def jetstream_error_payload?(body, headers)
-          headers.empty? && body.is_a?(Hash) && body['error'].is_a?(Hash)
+          headers.empty? && body.is_a?(Hash) && body['error'].is_a?(Hash) && body['error']['code'].is_a?(Integer)
         end
 
         # Builds a `NATS::JetStream::PubAck` from a decoded JSON hash.
@@ -117,18 +114,14 @@ module Rubyists
         # @param body [Hash] Decoded PubAck JSON hash.
         #
         # @return [NATS::JetStream::PubAck]
-        def build_pub_ack(body)
-          NATS::JetStream::PubAck.new(body.transform_keys(&:to_sym))
-        end
+        def build_pub_ack(body) = NATS::JetStream::PubAck.new(body.transform_keys(&:to_sym))
 
         # Builds a `NATS::JetStream::Error::APIError` from a decoded JetStream error hash.
         #
         # @param body [Hash] Decoded JetStream reply hash containing an `'error'` object.
         #
         # @return [NATS::JetStream::Error::APIError]
-        def build_api_error(body)
-          NATS::JetStream::Error::APIError.new(body['error'].transform_keys(&:to_sym))
-        end
+        def build_api_error(body) = NATS::JetStream::Error::APIError.new(body['error'].transform_keys(&:to_sym))
 
         # Wraps a successful response payload in `Dry::Monads::Success(Response)`.
         #
@@ -139,9 +132,8 @@ module Rubyists
         #
         # @return [Dry::Monads::Success]
         def success_response(request, data:, headers:, raw:)
-          Dry::Monads::Result::Success.new(
-            Response.new(data:, headers:, raw:, transport: request.transport, subject: request.subject, msg_id: request.msg_id),
-          )
+          res = Response.new(data:, headers:, raw:, transport: request.transport, subject: request.subject, msg_id: request.msg_id)
+          Dry::Monads::Result::Success.new(res)
         end
 
         # Wraps a confirmed `PubAck` in `Dry::Monads::Success(Response)`.
@@ -155,6 +147,47 @@ module Rubyists
           success_response(request, data:, headers: {}, raw: ack)
         end
 
+        # Finalizes a JetStream `PubAck`, failing fast when a stream-scoped duplicate belongs to a different subject.
+        #
+        # @param client [Object] Connected `NATS::Client`.
+        # @param request [Request] Outbound request.
+        # @param ack [NATS::JetStream::PubAck] Confirmed publish ack.
+        #
+        # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)` on cross-subject dedup collision.
+        def finalize_pub_ack(client, request, ack)
+          orig = duplicate_original_subject(client, ack)
+          return pub_ack_success(request, ack) unless orig && orig != request.subject
+
+          desc = "Nats-Msg-Id #{request.msg_id.inspect} was deduplicated against #{orig.inspect} in stream #{ack.stream} (seq #{ack.seq})"
+          failure_response(request, code: :duplicate_subject_mismatch, description: desc, raw: ack)
+        end
+
+        # Looks up the stored message subject for a duplicate `PubAck` when JetStream exposes `get_msg`.
+        #
+        # @param client [Object] Connected `NATS::Client`.
+        # @param ack [NATS::JetStream::PubAck] Confirmed publish ack.
+        #
+        # @return [String, nil] Original stored subject, or `nil` when not a duplicate or unavailable.
+        def duplicate_original_subject(client, ack)
+          return nil unless ack.duplicate == true && ack.stream && ack.seq
+
+          fetch_stored_subject(client, ack.stream, ack.seq)
+        end
+
+        # Fetches the original message's subject from JetStream for a stream sequence, returning `nil` if unavailable.
+        #
+        # @param client [Object] Connected `NATS::Client`.
+        # @param stream [String] JetStream stream name.
+        # @param seq [Integer] Stream sequence number.
+        #
+        # @return [String, nil]
+        def fetch_stored_subject(client, stream, seq)
+          js = client.jetstream if client.respond_to?(:jetstream)
+          js.get_msg(stream, seq:)&.subject if js.respond_to?(:get_msg)
+        rescue NATS::Error
+          nil
+        end
+
         # Wraps a Service API error reply in `Dry::Monads::Failure(ErrorResponse)`.
         #
         # @param request [Request] Outbound request.
@@ -163,14 +196,9 @@ module Rubyists
         #
         # @return [Dry::Monads::Failure]
         def service_error_failure(request, msg, headers)
-          failure_response(
-            request,
-            code: headers[ERROR_CODE_HEADER] || '500',
-            description: headers[ERROR_HEADER] || 'Service error',
-            data: parse_data(msg.data, headers:),
-            headers:,
-            raw: msg,
-          )
+          code = headers[ERROR_CODE_HEADER] || '500'
+          description = headers[ERROR_HEADER] || 'Service error'
+          failure_response(request, code:, description:, data: parse_data(msg.data, headers:), headers:, raw: msg)
         end
 
         # Wraps an error outcome in `Dry::Monads::Failure(ErrorResponse)`.
@@ -184,12 +212,9 @@ module Rubyists
         #
         # @return [Dry::Monads::Failure]
         def failure_response(request, code:, description:, raw:, data: nil, headers: {}) # rubocop:disable Metrics/ParameterLists
-          Dry::Monads::Result::Failure.new(
-            ErrorResponse.new(
-              code:, description:, data:, headers:, raw:,
-              transport: request.transport, subject: request.subject, msg_id: request.msg_id
-            ),
-          )
+          err = ErrorResponse.new(code:, description:, data:, headers:, raw:, transport: request.transport,
+            subject: request.subject, msg_id: request.msg_id)
+          Dry::Monads::Result::Failure.new(err)
         end
 
         # Wraps a NATS timeout or transport exception in `Dry::Monads::Failure(ErrorResponse)`.
@@ -199,8 +224,7 @@ module Rubyists
         #
         # @return [Dry::Monads::Failure]
         def transport_failure(request, error)
-          code = error.is_a?(NATS::Timeout) ? :timeout : :transport_error
-          failure_response(request, code:, description: error.message, raw: error)
+          failure_response(request, code: error.is_a?(NATS::Timeout) ? :timeout : :transport_error, description: error.message, raw: error)
         end
 
         # Maps non-retryable NATS dispatch exceptions to a terminal `Failure(ErrorResponse)`, or returns `nil` if retryable.
@@ -230,8 +254,8 @@ module Rubyists
         #
         # @return [Dry::Monads::Failure]
         def jetstream_api_failure(request, error)
-          code = (error.err_code || error.code || :jetstream_api_error).to_s
-          failure_response(request, code:, description: error.description || error.message, raw: error)
+          failure_response(request, code: (error.err_code || error.code || :jetstream_api_error).to_s,
+            description: error.description || error.message, raw: error)
         end
       end
     end

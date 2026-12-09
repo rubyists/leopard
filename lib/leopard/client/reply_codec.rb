@@ -60,14 +60,16 @@ module Rubyists
           "#{safe_segment(subject)}.#{safe_msg_id_segment(msg_id)}"
         end
 
-        # Returns `value` directly when valid as a NATS KV key segment, or its SHA-256 hex digest otherwise.
+        # Returns `value` directly when valid as a non-reserved NATS KV key segment, or an `h_`-prefixed SHA-256 digest otherwise.
         #
         # @param value [#to_s] Candidate segment.
         #
         # @return [String]
         def safe_segment(value)
           raw = value.to_s
-          NatsJetstreamReplyStore.valid_target?('b', raw) ? raw : Digest::SHA256.hexdigest(raw)
+          return raw if !raw.start_with?('h_') && NatsJetstreamReplyStore.valid_target?('b', raw)
+
+          "h_#{Digest::SHA256.hexdigest(raw)}"
         end
 
         # Returns `msg_id` directly when it is a single dot-free KV token, or an `h_`-prefixed SHA-256 digest otherwise.

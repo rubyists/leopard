@@ -216,6 +216,7 @@ end
 * Marks completion in the store strictly *before* `ack_sync` runs so a crash between `store.complete` and `ack_sync` replays the cached result without re-running the handler
 * Releases claims on retryable `Failure` and recovers stale `in_progress` leases via atomic CAS takeover
 * *Lease boundaries and external side effects:* a crash between a handler's side effect and `store.complete` leaves the key `in_progress` until `lease_ttl` expires, after which redelivery takes over and re-executes the handler; a handler that outlives `lease_ttl` can also be taken over while still running (its late `store.complete` is rejected by CAS). Size `lease_ttl` safely above max handler runtime, and guard external side effects with their own idempotency key or transactional coordination
+* *Namespaces and live Service API <-> JetStream cutovers:* default-durable JetStream endpoints and Service API endpoints share the message `subject` namespace automatically, so overlapping cutovers sharing a bucket execute each `Nats-Msg-Id` once; custom JetStream `durable:` consumers isolate by consumer name (preserving multi-consumer fan-out) and should pass an explicit shared `namespace:` on both listeners during overlapping cutovers
 * Pass `store:` with any object implementing `#claim`, `#complete`, `#release`, and `#takeover` to use Redis, Postgres, Memcached, or another backend
 
 == Client (`Rubyists::Leopard::Client`)
@@ -249,7 +250,9 @@ end
 * **Uniform `Success(Client::Response)` / `Failure(Client::ErrorResponse)` results:** parses JSON
   replies, decodes Service API error headers, and wraps JetStream `PubAck` metadata
 * **Exactly-once publish safety:** attaches `Nats-Msg-Id` (caller-provided `msg_id:` or generated
-  UUID) and reuses it across retries
+  UUID) and reuses it across retries; note that JetStream deduplicates `Nats-Msg-Id` per stream, so
+  multiple subjects sharing one wildcard stream require stream-unique `msg_id`s (Leopard fails fast
+  with `:duplicate_subject_mismatch` when a retained duplicate belongs to another subject)
 * **Client middleware (`#use`):** transforms outbound `Client::Request` payloads/headers (e.g.
   Protobuf encoding) and inbound `Client::Response` objects (e.g. Protobuf decoding)
 * **Durable JetStream replies (`reply: true` / `#fetch_reply`):** pass `reply: true` (or
