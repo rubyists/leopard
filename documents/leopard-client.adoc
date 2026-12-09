@@ -22,26 +22,30 @@ Protobuf encoding/decoding, tracing, auth headers, logging, etc.).
   whether a JetStream stream captures that subject via
   `jetstream.find_stream_name_by_subject(subject)`
   ** Stream found -> selects `:jetstream` (`jetstream.publish` awaiting `PubAck`)
-  ** `NATS::JetStream::Error::NotFound` (or JetStream unavailable) -> selects
-     `:service_api` (`client.request` awaiting reply)
-* Clear resolution logging on first lookup (and on any re-resolution):
+  ** `NATS::JetStream::Error::NotFound` -> selects `:service_api` (`client.request`
+     awaiting reply)
+  ** JetStream outages (`ServiceUnavailable`, `NoRespondersError`, `Timeout`) ->
+     fail closed as retryable `:transport_error` and leave the subject uncached
+     rather than misrouting to `:service_api`
+* Clear resolution logging on first lookup:
   ** Logs at `info` level with structured context (`subject:`, `transport:`,
-     `reason:`, e.g. `"captured by stream ORDERS"`, `"no JetStream stream captures subject"`,
-     or `"JetStream unavailable"`)
+     `reason:`, e.g. `"captured by stream ORDERS"` or
+     `"no JetStream stream captures subject"`)
 * Persistent per-subject caching by default:
   ** Once resolved on the first `#call` for a subject, the `subject -> transport`
      mapping is cached in a thread-safe map for the lifetime of the client so
      subsequent calls do zero stream checks and produce zero resolution log noise
   ** Optional `resolution_ttl:` (default `nil` / infinite) and
-     `client.clear_transport_cache!` remain available if explicit expiry is ever
-     wanted
-* Self-healing cache invalidation on live migration:
-  ** If a cached `:service_api` subject hits `NoRespondersError`, or a cached
-     `:jetstream` subject hits `NoStreamResponseError`, the client logs the
-     invalidation, clears that subject's entry, and re-resolves once
+     `client.clear_transport_cache!` allow re-probing without restarting
+* Operational migration patterns (instead of mid-flight transport guesswork):
+  ** Prefer versioned subjects (e.g. `orders.v2.charge`) for zero-overlap cutovers,
+     or configure an explicit shared `namespace:` on `IdempotencyMiddleware` during
+     in-place rolling overlap and transition clients via deploy, short
+     `resolution_ttl:`, or `clear_transport_cache!`
 * Explicit escape hatch: callers may still pass `transport: :service_api` or
-  `transport: :jetstream` at client initialization or per call (e.g. when a
-  wildcard audit stream overlaps a Service API subject)
+  `transport: :jetstream` at client initialization or per call (e.g. on
+  non-JetStream brokers or when a wildcard audit stream overlaps a Service API
+  subject)
 
 === 2. Unified `Success(Response)` and `Failure(ErrorResponse)` Return Contract
 
@@ -60,8 +64,10 @@ Every call returns a `Dry::Monads::Result`:
   ** `with(**attrs)` — returns a copy with updated fields (e.g. middleware
      replacing `data` with a decoded Protobuf struct)
 * `Failure(Rubyists::Leopard::Client::ErrorResponse)`:
-  ** `code` — Service API `Nats-Service-Error-Code`, `:timeout`,
-     `:no_responders`, `:stream_error`, or `:transport_error`
+  ** `code` — Service API `Nats-Service-Error-Code`, JetStream API error code,
+     `:timeout`, `:no_responders`, `:no_stream_response`,
+     `:duplicate_subject_mismatch`, `:duplicate_subject_unverified`,
+     `:not_found`, or `:transport_error`
   ** `description` — human-readable error message (`Nats-Service-Error` header
      or exception message)
   ** `data` — parsed error payload when present
@@ -82,6 +88,16 @@ Every call returns a `Dry::Monads::Result`:
   `IdempotencyMiddleware` deduplicate retries safely
 * Supports optional JetStream publish expectations (`expected_stream:`,
   `expected_last_msg_id:`, `expected_last_subject_sequence:`)
+* Guards against stream-scoped cross-subject `Nats-Msg-Id` collisions via
+  `Client::PubAckVerifier` (`:duplicate_subject_mismatch` when the retained
+  original message belongs to a different subject; `:duplicate_subject_unverified`
+  when a WorkQueue duplicate in a multi-subject stream has already been deleted)
+* Opt-in durable JetStream KV replies (`reply: true` / `reply: { bucket:, ttl:, key: }`):
+  persists replies at deterministic `<subject>.<msg_id>`, wakes callers via a
+  single per-client core-NATS inbox subscription (`_INBOX.leopard.<client_id>.*`),
+  short-circuits pre-publish from KV for explicit `msg_id:` calls, polls KV on
+  in-flight `PubAck.duplicate == true` retries, and supports stateless cross-pod
+  recovery via `client.fetch_reply(subject, msg_id)`
 
 === 4. Client Middleware Stack (`use`)
 
@@ -186,11 +202,22 @@ end
 * `lib/leopard/client/request.rb` — `Client::Request` struct
 * `lib/leopard/client/response.rb` — `Client::Response` and
   `Client::ErrorResponse` structs
+* `lib/leopard/client/wire.rb` — wire serialization, `Content-Type`-aware
+  parsing, expectation header translation, and result builders
+* `lib/leopard/client/pub_ack_verifier.rb` — cross-subject JetStream duplicate
+  verification (`:duplicate_subject_mismatch` / `:duplicate_subject_unverified`)
+* `lib/leopard/client/reply_codec.rb` — collision-free `<subject>.<msg_id>` KV
+  key encoding and durable reply envelope decoding (including Base64 binary)
+* `lib/leopard/client/reply_watcher.rb` — core-NATS inbox wake-up, pre-publish
+  KV short-circuiting, duplicate polling, and stateless `#fetch`
+* `lib/leopard/client/transport_cache.rb` — thread-safe single-flight subject
+  cache with generation guards and optional TTL
 * `lib/leopard/client/transport_resolver.rb` — subject -> transport resolution
-  with TTL cache and invalidation
-* `lib/leopard/client.rb` — `Rubyists::Leopard::Client` (`call`, `use`,
-  `with_prefix`, `close`, `.connect`, retry loop, middleware dispatch, and
-  Service API / JetStream terminal adapters)
+  (fail-closed on JetStream outages)
+* `lib/leopard/client/dispatcher.rb` — Service API / JetStream terminal dispatch
+  and bounded retry loop
+* `lib/leopard/client.rb` — `Rubyists::Leopard::Client` (`call`, `fetch_reply`,
+  `use`, `with_prefix`, `clear_transport_cache!`, `close`, `.connect`)
 
 === Modified Files
 
@@ -203,11 +230,13 @@ end
 === Unit Tests
 
 * `test/lib/client/transport_resolver_test.rb`:
-  ** Derives `:jetstream` when `find_stream_name_by_subject` succeeds and
-     `:service_api` on `NotFound` or unavailable JetStream
+  ** Derives `:jetstream` when `find_stream_name_by_subject` succeeds,
+     `:service_api` on `NotFound`, and fails closed (leaving the subject uncached)
+     when JetStream is unavailable
   ** Logs the resolved transport and reason once on initial lookup
   ** Caches subject -> transport persistently so subsequent calls do zero
-     stream checks, and supports invalidation and optional `resolution_ttl:`
+     stream checks, and supports invalidation, single-flight coalescing, and
+     optional `resolution_ttl:`
 * `test/lib/client_test.rb`:
   ** Middleware executes in registration order on outbound `Request` and
      unwinds on `Success(Response)` / `Failure(ErrorResponse)` (including
@@ -230,8 +259,14 @@ end
 . End-to-end exactly-once round-trip: `Leopard::Client` -> JetStream stream ->
   `NatsApiServer` (`transport :jetstream`) + `IdempotencyMiddleware` (NATS KV)
   processes duplicate `msg_id:` calls strictly once
-. Live migration self-healing: subject starts on `:service_api`, moves to a
-  JetStream stream, and the same client instance transparently re-resolves
+. Documented overlapping cutover: Service API and JetStream listeners sharing an
+  explicit `IdempotencyMiddleware` `namespace:` execute once while the client
+  transitions cleanly via `clear_transport_cache!`
+. Cross-subject `msg_id` reuse in a single wildcard stream fails fast with
+  `:duplicate_subject_mismatch` (while retained) or `:duplicate_subject_unverified`
+  (after WorkQueue ack/deletion)
+. Durable KV replies (`reply: true`), pre-publish KV short-circuiting, in-flight
+  pod-death recovery inside `duplicate_window`, and stateless `#fetch_reply`
 . Client middleware round-trip: binary/custom-header middleware encodes
   outbound request and decodes inbound response end-to-end
 . Service API `Failure` from server surfaces as `Failure(ErrorResponse)` with
@@ -246,7 +281,8 @@ end
 == Acceptance Criteria
 
 * `Leopard::Client#call` derives `:jetstream` vs `:service_api` automatically
-  from the subject by default, with TTL caching, live-migration re-resolution,
+  from the subject by default, with single-flight caching, optional
+  `resolution_ttl:`, `#clear_transport_cache!`, fail-closed JetStream probing,
   and explicit `transport:` override
 * Returns `Success(Client::Response)` or `Failure(Client::ErrorResponse)`
   uniformly across both transports
