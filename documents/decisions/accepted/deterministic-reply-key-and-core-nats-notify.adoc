@@ -1,14 +1,15 @@
 = ADR: Deterministic `<subject>.<msg_id>` Reply Keys and Core-NATS Notifications
 :status: Accepted
 :date: 2026-12-07
+:superseded-adr: reply-in-a-key-for-durability.adoc
 
-*Status*: Accepted +
-*Date*: 2026-12-07 +
-*Supersedes*: Key-scoping and KV watcher decisions in `reply-in-a-key-for-durability.adoc`
+*Status*: {status} +
+*Date*: {date} +
+*Supersedes*: Key-scoping and KV watcher decisions in `{superseded-adr}`
 
 == Context
 
-`reply-in-a-key-for-durability.adoc` proposed scoping reply keys to `<client_id>.<msg_id>` and using one lazy `kv.watch("<client_id>.*")` per `(client, bucket)` pair. That design has two limitations in Kubernetes production deployments:
+`{superseded-adr}` proposed scoping reply keys to `<client_id>.<msg_id>` and using one lazy `kv.watch("<client_id>.*")` per `(client, bucket)` pair. That design has two limitations in Kubernetes production deployments:
 
 * *Pod-death deadlock inside JetStream's `duplicate_window`*: If Pod A times out and dies while a worker is still executing `msg_id`, Pod B retrying the same `msg_id` uses a different `<client_id>` key; JetStream drops Pod B's duplicate publish, so the worker never writes Pod B's key and Pod B times out even though the reply exists under Pod A's key
 * *Watcher fan-out vs isolation*: Switching the KV watcher to `<subject>.>` fixes cross-pod lookup, but fans out every reply on `subject` to every watching pod at thousands of requests/sec and still creates JetStream ordered consumers on the KV stream
