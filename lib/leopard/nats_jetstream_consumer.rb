@@ -63,10 +63,7 @@ module Rubyists
       # @return [void]
       def stop
         @running = false
-        threads.each(&:join)
-        subscriptions.each(&:unsubscribe)
-        threads.clear
-        subscriptions.clear
+        [threads, subscriptions].each { |list| list.each { |item| item.respond_to?(:join) ? item.join : item.unsubscribe } && list.clear }
       end
 
       private
@@ -77,7 +74,11 @@ module Rubyists
       #
       # @return [NatsJetstreamCallbacks]
       def build_callbacks(dependencies)
-        reply_store = dependencies.fetch(:reply_store) { NatsJetstreamReplyStore.new(jetstream: @jetstream, logger: @logger) if @jetstream }
+        reply_store = dependencies.fetch(:reply_store) do
+          @jetstream && NatsJetstreamReplyStore.new(
+            jetstream: @jetstream, logger: @logger, extra_response_headers: dependencies.fetch(:extra_response_headers, []),
+          )
+        end
         dependencies.fetch(:callback_builder, NatsJetstreamCallbacks).new(logger: @logger, reply_store:)
       end
 

@@ -17,6 +17,9 @@ module Rubyists
       # Supported policies when a message has no extractable idempotency key.
       MISSING_KEY_POLICIES = %i[reject passthrough].freeze
 
+      # Terminal failure payload returned when `on_missing_key: :reject` encounters a keyless message.
+      MISSING_KEY_FAILURE = { code: '400', error: 'missing idempotency key', terminal: true }.freeze
+
       # Builds an idempotency middleware instance for Leopard's middleware stack.
       #
       # @param app [#call] Next application in the middleware stack.
@@ -31,6 +34,7 @@ module Rubyists
         @lease_ttl = validate_lease_ttl!(@opts.fetch(:lease_ttl, DEFAULT_LEASE_TTL))
         @on_missing_key = validate_missing_key_policy!(@opts.fetch(:on_missing_key, :reject))
         @clock = @opts.fetch(:clock, -> { Time.now.to_f })
+        @extra_headers = Middleware.declared_response_headers(@app)
       end
 
       # Executes the wrapped handler at most once per namespaced idempotency key.
@@ -120,9 +124,7 @@ module Rubyists
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [Dry::Monads::Result]
-      def handle_missing_key(wrapper)
-        @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(code: '400', error: 'missing idempotency key')
-      end
+      def handle_missing_key(wrapper) = @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(MISSING_KEY_FAILURE)
 
       # Returns the configured store or builds a default {Idempotency::Stores::NatsKv} from the message's client.
       #
@@ -220,7 +222,7 @@ module Rubyists
       # @return [Hash]
       def completed_record(value, wrapper)
         raw_hdrs = headers_for(wrapper)
-        hdrs = raw_hdrs ? { 'headers' => Middleware.filter_safe_response_headers(raw_hdrs) } : {}
+        hdrs = raw_hdrs ? { 'headers' => Middleware.filter_safe_response_headers(raw_hdrs, extra: @extra_headers) } : {}
         { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **hdrs }
       end
 
@@ -234,8 +236,8 @@ module Rubyists
         hdrs = headers_for(wrapper)
         return unless hdrs && cached_headers.is_a?(Hash)
 
-        hdrs.delete_if { |name, _| Middleware.safe_response_header?(name) }
-        cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k) }
+        hdrs.delete_if { |name, _| Middleware.safe_response_header?(name, extra: @extra_headers) }
+        cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k, extra: @extra_headers) }
       end
 
       # Validates the configured missing-key policy.

@@ -471,14 +471,11 @@ module Rubyists
         # @return [Transports::JetStream] Configured JetStream adapter.
         def build_jetstream_transport(klass, endpoints)
           klass.new(
-            client: @client,
-            endpoints:,
-            groups: self.class.groups.dup,
-            process_message: method(:process_transport_message),
-            logger:,
+            client: @client, endpoints:, groups: self.class.groups.dup,
+            process_message: method(:process_transport_message), logger:,
             default_options: self.class.config.transport_options,
-            consumer_class: jetstream_consumer_class,
-            thread_factory:,
+            consumer_class: jetstream_consumer_class, thread_factory:,
+            extra_response_headers: Middleware.declared_response_headers(self.class.middleware)
           )
         end
 

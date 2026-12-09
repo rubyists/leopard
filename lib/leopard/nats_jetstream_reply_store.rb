@@ -87,13 +87,15 @@ module Rubyists
       # @param logger [#warn, #error] Logger for invalid reply header warnings.
       # @param default_bucket [String] Fallback KV bucket when `Leopard-Reply-Bucket` is omitted.
       # @param default_ttl [Numeric] Fallback bucket TTL in seconds when creating a missing bucket.
+      # @param extra_response_headers [Array<String>] Optional extra allowlisted response headers (from codec `.response_headers`).
       #
       # @return [void]
-      def initialize(jetstream:, logger:, default_bucket: DEFAULT_BUCKET, default_ttl: DEFAULT_TTL)
+      def initialize(jetstream:, logger:, default_bucket: DEFAULT_BUCKET, default_ttl: DEFAULT_TTL, extra_response_headers: [])
         @jetstream = jetstream
         @logger = logger
         @default_bucket = default_bucket.to_s
         @default_ttl = parse_positive_ttl(default_ttl) || DEFAULT_TTL
+        @extra_response_headers = Array(extra_response_headers)
       end
 
       # Writes a successful handler reply envelope to NATS KV when `Leopard-Reply-Key` is present.
@@ -240,7 +242,8 @@ module Rubyists
       #
       # @return [Hash{String => String}]
       def reply_headers_for(wrapper)
-        Middleware.filter_safe_response_headers(wrapper.respond_to?(:headers) ? wrapper.headers.to_h : nil)
+        Middleware.filter_safe_response_headers(wrapper.respond_to?(:headers) ? wrapper.headers.to_h : nil,
+          extra: @extra_response_headers)
       end
 
       # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.

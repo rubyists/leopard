@@ -36,10 +36,7 @@ module Rubyists
       INTERNAL_HEADER_PREFIXES = %w[nats- leopard-reply- leopard-notify-].freeze
 
       # Lowercase exact names of payload-decoding response headers safe to persist in NATS KV stores.
-      SAFE_RESPONSE_HEADERS = %w[content-type content-encoding].freeze
-
-      # Lowercase prefix for Leopard-owned codec/schema metadata headers safe to persist in NATS KV stores.
-      SAFE_RESPONSE_HEADER_PREFIX = 'leopard-'
+      SAFE_RESPONSE_HEADERS = %w[content-type content-encoding leopard-proto-type].freeze
 
       # @!attribute [r] app
       #
@@ -79,28 +76,64 @@ module Rubyists
       # @return [Boolean]
       def self.internal_header?(name) = INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.downcase.start_with?(prefix) }
 
+      # Returns extra response header names owned by this middleware that are safe to persist in NATS KV.
+      #
+      # Codecs with custom schema headers override this class method (e.g. `%w[X-Msgpack-Schema]`).
+      #
+      # @return [Array<String>]
+      def self.response_headers = [].freeze
+
+      # Collects safe extra response header names declared via `.response_headers` on a stack or live chain.
+      #
+      # @param source [Array, Object] Registered middleware entries (`[[klass, ...]]`), classes, or live `@app` chain.
+      #
+      # @return [Array<String>]
+      def self.declared_response_headers(source)
+        middleware_classes_in(source).flat_map { |k| k.respond_to?(:response_headers) ? Array(k.response_headers) : [] }
+          .map { |h| h.to_s.downcase }.reject { |h| h.empty? || internal_header?(h) }.uniq
+      end
+
+      # Extracts middleware classes from a registered stack array or live Rack-style `@app` chain.
+      #
+      # @param source [Array, Object] Stack array or middleware chain head.
+      #
+      # @return [Array<Class>]
+      def self.middleware_classes_in(source)
+        return source.map { |e| e.is_a?(Array) ? e.first : e } if source.is_a?(Array)
+
+        classes = []
+        node = source
+        while node
+          classes << node.class
+          node = node.respond_to?(:app) ? node.app : nil
+        end
+        classes
+      end
+
       # Reports case-insensitively whether `name` is an allowlisted response/codec header safe to persist in NATS KV.
       #
-      # Permits `Content-Type`, `Content-Encoding`, and non-transport `Leopard-*` headers (such as
-      # `Leopard-Proto-Type`), rejecting transport headers and all caller/arbitrary headers.
+      # Permits `SAFE_RESPONSE_HEADERS` (`Content-Type`, `Content-Encoding`, `Leopard-Proto-Type`) plus
+      # any exact names passed via `extra:` (from codec `.response_headers`), rejecting internal transport headers.
       #
       # @param name [String, Symbol] Header name to inspect.
+      # @param extra [Array<String>, nil] Optional codec-declared extra safe response header names.
       #
       # @return [Boolean]
-      def self.safe_response_header?(name)
+      def self.safe_response_header?(name, extra: nil)
         lower = name.to_s.downcase
-        !internal_header?(lower) && (SAFE_RESPONSE_HEADERS.include?(lower) || lower.start_with?(SAFE_RESPONSE_HEADER_PREFIX))
+        !internal_header?(lower) && (SAFE_RESPONSE_HEADERS.include?(lower) || Array(extra).any? { |h| h.to_s.casecmp?(lower) })
       end
 
       # Returns a new hash containing only allowlisted response/codec headers from `headers`.
       #
       # @param headers [Hash, nil] Source headers hash.
+      # @param extra [Array<String>, nil] Optional codec-declared extra safe response header names.
       #
       # @return [Hash{String => Object}]
-      def self.filter_safe_response_headers(headers)
+      def self.filter_safe_response_headers(headers, extra: nil)
         return {} unless headers.is_a?(Hash)
 
-        headers.each_with_object({}) { |(k, v), acc| acc[k.to_s] = v if safe_response_header?(k) }
+        headers.each_with_object({}) { |(k, v), acc| acc[k.to_s] = v if safe_response_header?(k, extra:) }
       end
 
       # Initializes a middleware wrapping `app` with optional positional hash and/or keyword options.

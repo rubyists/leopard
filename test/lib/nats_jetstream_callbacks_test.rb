@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/idempotency_middleware'
 require Rubyists::Leopard.libroot / 'leopard/message_processor'
 require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_callbacks'
 require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_endpoint'
@@ -203,7 +204,20 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
     assert_equal %i[nak], events
   end
 
+  def test_missing_idempotency_key_failure_writes_reply_and_terms_instead_of_retrying
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), missing_key_rejection)
+
+    assert_equal %i[write_failure term], events
+  end
+
   private
+
+  def missing_key_rejection
+    Rubyists::Leopard::IdempotencyMiddleware.new(->(_) { flunk }, store: Object.new).call(Struct.new(:msg_id, :metadata).new(nil, nil))
+  end
 
   def meta_wrapper(raw, num_delivered)
     Struct.new(:raw, :reply_key, :metadata).new(raw, 'cli1.msg-1', Struct.new(:num_delivered).new(num_delivered))

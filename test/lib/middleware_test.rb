@@ -19,6 +19,8 @@ class HeaderInspectingMiddleware < Rubyists::Leopard::Middleware
 end
 
 class SampleCodecMiddleware < Rubyists::Leopard::CodecMiddleware
+  def self.response_headers = %w[X-Sample-Schema Nats-Msg-Id]
+
   def call(env)
     return @app.call(env) unless content_type(env)&.include?(options[:media_type])
     return reject('malformed frame', data: { offset: 4 }) if env.raw.data == 'BAD'
@@ -134,6 +136,17 @@ class MiddlewarePrototypeTest < Minitest::Test
     client.use(DuckTypedCodecMiddleware)
 
     assert_equal [true, true], codec_stack_flags(server, client)
+  end
+
+  def test_exact_response_header_allowlist_rejects_unlisted_leopard_headers_and_collects_codec_declarations
+    mw = Rubyists::Leopard::Middleware
+    chain = SampleCodecMiddleware.new(->(e) { e }, media_type: 'application/x-beta', tag: 'beta')
+
+    flags = %w[Content-Type Leopard-Proto-Type Leopard-Tenant Leopard-Request-Id].map { |name| mw.safe_response_header?(name) }
+
+    assert_equal [true, true, false, false], flags
+    assert_equal ['x-sample-schema'], mw.declared_response_headers([[SampleCodecMiddleware, [], nil]])
+    assert_equal ['x-sample-schema'], mw.declared_response_headers(chain)
   end
 
   private

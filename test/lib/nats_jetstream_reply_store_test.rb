@@ -67,18 +67,25 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
   end
 
   def test_strips_lowercase_internal_and_non_allowlisted_headers_from_durable_reply_envelope
-    headers = {
-      'leopard-reply-key' => 'billing.charge.msg-2', 'leopard-reply-bucket' => 'custom_replies',
-      'leopard-notify-subject' => '_INBOX.leopard.c2.t2', 'nats-msg-id' => 'm2',
-      'authorization' => 'Bearer SECRET', 'set-cookie' => 's=1',
-      'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event'
-    }
-    @store.write_success(build_wrapper(headers), { ok: true })
+    store = Rubyists::Leopard::NatsJetstreamReplyStore.new(
+      jetstream: @jetstream, logger: @logger, extra_response_headers: %w[X-Msgpack-Schema],
+    )
+    store.write_success(build_wrapper(lowercase_and_custom_headers), { ok: true })
+    expected = { 'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event', 'X-Msgpack-Schema' => 'EventV1' }
 
-    assert_equal({ 'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event' }, JSON.parse(@puts.first[2])['headers'])
+    assert_equal expected, JSON.parse(@puts.first[2])['headers']
   end
 
   private
+
+  def lowercase_and_custom_headers
+    {
+      'leopard-reply-key' => 'billing.charge.msg-2', 'leopard-reply-bucket' => 'custom_replies',
+      'leopard-notify-subject' => '_INBOX.leopard.c2.t2', 'nats-msg-id' => 'm2',
+      'authorization' => 'Bearer SECRET', 'set-cookie' => 's=1', 'Leopard-Tenant' => 'acme',
+      'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event', 'X-Msgpack-Schema' => 'EventV1'
+    }
+  end
 
   def mixed_reply_headers
     {
