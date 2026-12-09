@@ -217,19 +217,33 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
     assert_equal [true, :duplicate_subject_mismatch, :duplicate_subject_mismatch, 1], outcomes
   end
 
-  def test_documented_overlapping_cutover_with_shared_namespace_and_cache_clear_executes_once
+  def test_versioned_migration_with_shared_namespace_deduplicates_cross_version_retry
     executions = Queue.new
     names = build_names
     @buckets << names[:bucket]
-    client = setup_shared_namespace_overlap(names, executions)
-    client.clear_transport_cache!
-    result = client.call(names[:subject], { step: 2 }, msg_id: "cut-#{names[:token]}")
+    summary = run_versioned_v1_to_v2_retry(names, executions)
 
-    assert_equal [:jetstream, "cut-#{names[:token]}"], [result.value!.transport, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
+    assert_equal [:service_api, :jetstream, "op-#{names[:token]}"], summary
     assert_no_extra_execution(executions)
   end
 
+  def test_stop_then_start_in_place_cutover_transitions_after_cache_clear
+    names = build_names
+    transports = run_stop_then_start_cutover(new_client, names)
+
+    assert_equal %i[service_api jetstream], transports
+  end
+
   private
+
+  def run_stop_then_start_cutover(client, names)
+    worker = start_shared_ns_worker("#{names[:service]}V1", names, Queue.new, subject: names[:subject])
+    before = client.call(names[:subject], { step: 1 }).value!.transport
+    @workers.delete(worker)&.stop
+    create_stream(names)
+    client.clear_transport_cache!
+    [before, client.call(names[:subject], { step: 2 }).value!.transport]
+  end
 
   def run_precondition_calls(client, names)
     wrong_stream = client.call(names[:subject], { n: 1 }, expected_stream: 'WRONG_STREAM')
@@ -250,29 +264,37 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
 
   def stream_messages(names) = @jetstream.stream_info(names[:stream]).state.messages
 
-  def setup_shared_namespace_overlap(names, executions)
-    start_shared_ns_worker("#{names[:service]}Old", names, executions)
-    client = new_client
-    client.call(names[:subject], { step: 1 }, msg_id: "warm-#{names[:token]}")
-    Timeout.timeout(WAIT_TIMEOUT) { executions.pop }
-    create_stream(names)
-    start_shared_ns_worker("#{names[:service]}New", names, executions, jetstream: true)
-    wait_for_js_consumer(names)
-    client
+  def run_versioned_v1_to_v2_retry(names, executions)
+    v1_sub = "#{names[:subject]}.v1"
+    v2_sub = "#{names[:subject]}.v2"
+    start_versioned_listeners(names, executions, v1_sub, v2_sub)
+    msg_id = "op-#{names[:token]}"
+    r1 = new_client.call(v1_sub, { step: 1 }, msg_id:)
+    r2 = new_client.call(v2_sub, { step: 1 }, msg_id:)
+    [r1.value!.transport, r2.value!.transport, Timeout.timeout(WAIT_TIMEOUT) { executions.pop }]
   end
 
-  def start_shared_ns_worker(service_name, names, executions, jetstream: false)
-    klass = build_shared_ns_class(service_name, names, executions, jetstream:)
+  def start_versioned_listeners(names, executions, v1_sub, v2_sub)
+    start_shared_ns_worker("#{names[:service]}Old", names, executions, subject: v1_sub)
+    @jetstream.add_stream(name: names[:stream], subjects: [v2_sub])
+    @streams << names[:stream]
+    start_shared_ns_worker("#{names[:service]}New", names, executions, subject: v2_sub, jetstream: true)
+    wait_for_js_consumer(names)
+  end
+
+  def start_shared_ns_worker(service_name, names, executions, subject:, jetstream: false)
+    klass = build_shared_ns_class(service_name, names, executions, subject:, jetstream:)
     worker = klass.new
     worker.setup_worker(nats_url: NATS_URL, service_opts: { name: service_name, version: '1.0.0' })
     @workers << worker
+    worker
   end
 
-  def build_shared_ns_class(service_name, names, executions, jetstream: false)
+  def build_shared_ns_class(service_name, names, executions, subject:, jetstream: false)
     klass = register_integration_service(service_name)
     klass.transport :jetstream, fetch_timeout: 0.25 if jetstream
     klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], namespace: names[:subject], ttl: 60
-    opts = jetstream ? { subject: names[:subject], durable: names[:durable] } : { subject: names[:subject] }
+    opts = jetstream ? { subject:, durable: names[:durable] } : { subject: }
     klass.endpoint(:events, **opts) { |msg| (executions << msg.msg_id) && Dry::Monads::Success(ok: true) }
     klass
   end
@@ -288,7 +310,7 @@ class ClientExpectationsAndStreamDedupIntegrationTest < Minitest::Test
   def assert_no_extra_execution(queue)
     Timeout.timeout(0.6) { queue.pop }
 
-    flunk 'expected strictly one execution during overlapping cutover'
+    flunk 'expected strictly one execution across v1/v2 retry'
   rescue Timeout::Error
     nil
   end

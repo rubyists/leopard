@@ -85,8 +85,8 @@ module Rubyists
 
       # Resolves the key namespace so independent listeners sharing the default bucket never collide.
       #
-      # Pass an explicit shared `namespace:` on both listeners if running an overlapping Service API and
-      # JetStream cutover on the same subject.
+      # Pass an explicit shared `namespace:` on both listeners during a versioned Service API (`v1`) to
+      # JetStream (`v2`) migration if retries of the same operation ID may cross versions.
       #
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #

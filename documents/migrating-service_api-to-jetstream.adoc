@@ -48,18 +48,39 @@ to migrate later.
 
 == Strategy 1: Versioned Subjects (Recommended)
 
-Moving to a new subject version provides zero downtime, zero dual-delivery overlap, and instant
+Moving to a new subject version provides zero downtime, zero same-subject reply races, and instant
 rollback without any client cache invalidation window.
 
 === Playbook
 
+. *Ensure both versions share an idempotency namespace (or pin retries to the original subject):*
+  if an ambiguous `v1` attempt might be retried on `v2` during rollout (or a `v2` attempt retried
+  on `v1` during rollback), both listeners *must* share the same idempotency `bucket:` and an
+  explicit `namespace:` (for example, `namespace: 'orders.charge'`) and callers must reuse the same
+  logical operation `msg_id:` across the retry
 . *Provision the JetStream stream* on a new subject version (for example, `orders.v2.charge`) with
   an appropriate `duplicate_window` and retention policy (`workqueue` or `limits`)
 . *Deploy the JetStream listener* with `transport :jetstream`, an explicit `durable:` consumer
-  name, and `IdempotencyMiddleware`:
+  name, and `IdempotencyMiddleware` sharing `bucket:` and `namespace:` with `v1`:
 +
 [source,ruby]
 ----
+# Existing Service API listener (sharing bucket + explicit namespace with v2)
+class OrdersV1Listener
+  include Rubyists::Leopard::NatsApiServer
+
+  use Rubyists::Leopard::IdempotencyMiddleware,
+    bucket: 'orders_idempotency',
+    namespace: 'orders.charge',
+    ttl: 86_400,
+    lease_ttl: 30
+
+  endpoint :charge, subject: 'orders.v1.charge' do |msg|
+    Success(charge_account(msg.data))
+  end
+end
+
+# New JetStream listener on v2 (same bucket + explicit namespace prevents v1/v2 double-charge)
 class OrdersV2Listener
   include Rubyists::Leopard::NatsApiServer
 
@@ -67,6 +88,7 @@ class OrdersV2Listener
 
   use Rubyists::Leopard::IdempotencyMiddleware,
     bucket: 'orders_idempotency',
+    namespace: 'orders.charge',
     ttl: 86_400,
     lease_ttl: 30
 
@@ -76,6 +98,9 @@ class OrdersV2Listener
 end
 ----
 . *Roll callers over* to `orders.v2.charge`:
+  * Pin in-flight retries to the original subject (`orders.v1.charge`) whenever possible, and share
+    the operation `msg_id:` plus explicit `namespace:` across `v1` and `v2` so cross-version retries
+    during rollout or rollback still execute strictly once
   * Clients using `transport: :auto` discover `:jetstream` automatically on the first call to
     `orders.v2.charge` (or set `transport: :jetstream` explicitly)
   * If callers expect a handler return payload rather than a `PubAck`, opt into durable KV replies
@@ -85,98 +110,59 @@ end
 
 === Why Prefer Versioned Subjects
 
-* Zero overlap between core-NATS Service API subscribers and the JetStream stream
+* Zero reply-inbox contention between core-NATS Service API subscribers and the JetStream stream
 * No client transport cache staleness or `resolution_ttl:` tuning required
-* Clean rollback: point callers back to `orders.v1.charge` while `v1` is still running
+* Clean rollback: point new requests back to `orders.v1.charge` while `v1` is still running (with
+  shared `namespace:` protecting any retries that cross versions)
 
-== Strategy 2: In-Place Cutover (Same Subject)
+== Strategy 2: In-Place Cutover (Stop-Then-Start)
 
 When callers cannot change subjects (for example, external publishers pinned to `orders.charge`),
-choose between a brief stop-then-start cutover or an overlapping rolling cutover.
+use a *stop-then-start* cutover during a brief maintenance window. Do *not* run a Service API
+listener and a JetStream stream concurrently on the same subject (see Hard Edge #1).
 
-=== Option 2A: Stop-Then-Start (Brief Maintenance Window)
+=== Playbook
 
-. Stop the Service API listener on `orders.charge`
-. Create the JetStream stream capturing `orders.charge` and start the JetStream consumer
-. Refresh long-lived clients (rolling deploy, `client.clear_transport_cache!`, or a temporary
+. *Drain and stop* the Service API listener on `orders.charge` (confirm zero active core-NATS
+  subscribers remain on that subject)
+. *Create the JetStream stream* capturing `orders.charge` and start the JetStream consumer
+. *Refresh long-lived clients* (rolling deploy, `client.clear_transport_cache!`, or a temporary
   `resolution_ttl:`) so cached `:service_api` entries re-probe and pick up `:jetstream`
-
-=== Option 2B: Overlapping Zero-Gap Cutover
-
-If the old Service API listener must stay running while the JetStream stream and consumer come
-online, both listeners *will* receive every publish during the overlap window. Prevent duplicate
-side effects by sharing both the idempotency KV bucket and an explicit `namespace:`:
-
-[source,ruby]
-----
-# Old Service API listener (deploy this update before creating the stream)
-class OrdersLegacyListener
-  include Rubyists::Leopard::NatsApiServer
-
-  use Rubyists::Leopard::IdempotencyMiddleware,
-    bucket: 'orders_idempotency',
-    namespace: 'orders.charge',
-    ttl: 86_400,
-    lease_ttl: 30
-
-  endpoint :charge, subject: 'orders.charge' do |msg|
-    Success(charge_account(msg.data))
-  end
-end
-
-# New JetStream listener (shares bucket AND namespace with OrdersLegacyListener)
-class OrdersJetStreamListener
-  include Rubyists::Leopard::NatsApiServer
-
-  transport :jetstream
-
-  use Rubyists::Leopard::IdempotencyMiddleware,
-    bucket: 'orders_idempotency',
-    namespace: 'orders.charge',
-    ttl: 86_400,
-    lease_ttl: 30
-
-  endpoint :charge, subject: 'orders.charge', durable: 'orders-charge' do |msg|
-    Success(charge_account(msg.data))
-  end
-end
-----
-
-Cutover sequence:
-
-. Roll out the shared `IdempotencyMiddleware` (`bucket:` + explicit `namespace:`) on the Service
-  API listener and confirm every caller sends `Nats-Msg-Id` (`Leopard::Client` attaches it
-  automatically)
-. Create the JetStream stream for `orders.charge` and start the JetStream consumer
-. Transition long-lived clients to `:jetstream` (deploy with `transport: :jetstream`, use a short
-  `resolution_ttl:` during the migration window, or invoke `client.clear_transport_cache!`)
-. Drain and stop the old Service API listener once all callers are on `:jetstream`
 
 == Hard Edges
 
-These are strict NATS and Leopard invariants. Ignoring them can cause double execution, silently
-dropped work, or broken caller expectations.
+These are strict NATS and Leopard invariants. Ignoring them can cause reply corruption, double
+execution, silently dropped work, or broken caller expectations.
 
-=== 1. Dual Delivery During Core-NATS + JetStream Overlap
+=== 1. Do Not Overlap Service API and JetStream on the Same Subject
 
 In NATS, a JetStream stream captures matching publishes *in addition to* any active core-NATS
-subscribers (including Service API endpoints). While both are active on `orders.charge`, a single
-publish hits *both* the Service API worker and the JetStream stream.
+subscribers on that subject, and *both* the stream (`PubAck`) and the Service API responder
+(handler reply) publish back to the caller's single core-NATS reply inbox.
 
-* *Mitigation:* use versioned subjects (Strategy 1) to eliminate overlap altogether, or enforce a
-  shared idempotency `bucket:` and explicit `namespace:` on both listeners (Option 2B)
+* *Failure modes even with shared idempotency:*
+  ** A warmed `:service_api` client can receive JetStream's `PubAck` JSON as its handler result
+  ** A `:jetstream` client (`js.publish`) can receive a fast Service API handler reply first and
+     fail with `ArgumentError` when `nats-pure` attempts to construct `PubAck` from the application
+     payload
+  ** Both workers receive every message during overlap, doubling load and creating race windows
+* *Mitigation:* never run a Service API listener and a JetStream stream concurrently on the same
+  subject; use versioned subjects (Strategy 1) for zero downtime or stop-then-start (Strategy 2)
+  when keeping the same subject
 
-=== 2. Idempotency Namespace Mismatch
+=== 2. Idempotency Namespace Mismatch Across Versions
 
 By default, `IdempotencyMiddleware` namespaces keys by `subject` on Service API and by consumer
 `durable` name on JetStream so independent JetStream fan-out consumers (e.g. `billing` and `audit`)
 never collide in a shared bucket.
 
-* *Failure mode:* if an overlapping Service API listener and JetStream consumer share a bucket
-  without an explicit `namespace:`, Service API claims `orders.charge/<msg_id>` while JetStream
-  claims `orders-charge/<msg_id>` — both claims succeed and the handler runs twice
-* *Mitigation:* pass `namespace: 'orders.charge'` explicitly on both listeners whenever they run
-  concurrently on the same subject
+* *Failure mode:* during a versioned `v1` -> `v2` rollout or rollback, if an ambiguous `v1` call
+  with `msg_id: 'charge-42'` is retried against `orders.v2.charge`, `v1` claims
+  `orders.v1.charge/charge-42` while `v2` claims `orders-v2-charge/charge-42` — both claims succeed
+  and the side effect executes twice even when both listeners share a KV bucket
+* *Mitigation:* pin retries to the original subject (`orders.v1.charge`) and/or pass the same
+  explicit `namespace:` (e.g. `namespace: 'orders.charge'`) and `bucket:` on both `v1` and `v2`
+  listeners while preserving the logical operation `msg_id:` across retries
 
 === 3. Return Payload Contract (`PubAck` vs Handler Result)
 
@@ -300,11 +286,12 @@ is not preserved across workers.
 
 == Cutover Checklist
 
-* [ ] Decide strategy: versioned subject (preferred) vs in-place cutover
+* [ ] Decide strategy: versioned subject (preferred) vs in-place stop-then-start (never overlap Service API and JetStream on the same subject)
+* [ ] For versioned rollouts, pin retries to the original subject and/or share `IdempotencyMiddleware` `bucket:` and explicit `namespace:` across `v1` and `v2`
 * [ ] Confirm whether callers need `PubAck` (fire-and-forget) or handler results (`reply: true`)
 * [ ] Choose single-subject stream or verify stream-unique `msg_id` formatting for wildcard streams
 * [ ] Configure stream `retention`, `duplicate_window`, storage limits, and consumer `max_deliver` / `ack_wait`
 * [ ] Audit handler `Failure` vs exception behavior for `nak` vs `term` semantics
-* [ ] Size `IdempotencyMiddleware` `ttl` and `lease_ttl` (and set shared `namespace:` + `bucket:` if overlapping in-place)
+* [ ] Size `IdempotencyMiddleware` `ttl` and `lease_ttl` safely above max handler runtime
 * [ ] Verify client rollout plan (`orders.v2.*`, explicit `transport: :jetstream`, `resolution_ttl:`, or rolling restart)
 * [ ] Monitor consumer lag (`num_pending`), redeliveries (`num_redelivered`), and idempotency KV size during soak before retiring the Service API listener

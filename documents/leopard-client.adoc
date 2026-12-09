@@ -38,10 +38,11 @@ Protobuf encoding/decoding, tracing, auth headers, logging, etc.).
   ** Optional `resolution_ttl:` (default `nil` / infinite) and
      `client.clear_transport_cache!` allow re-probing without restarting
 * Operational migration patterns (instead of mid-flight transport guesswork):
-  ** Prefer versioned subjects (e.g. `orders.v2.charge`) for zero-overlap cutovers,
-     or configure an explicit shared `namespace:` on `IdempotencyMiddleware` during
-     in-place rolling overlap and transition clients via deploy, short
-     `resolution_ttl:`, or `clear_transport_cache!`
+  ** Prefer versioned subjects (e.g. `orders.v2.charge`, pinning retries to the
+     original subject or sharing an explicit `IdempotencyMiddleware` `namespace:`
+     across `v1` and `v2`), or use stop-then-start for in-place same-subject
+     cutovers followed by client deploy, short `resolution_ttl:`, or
+     `clear_transport_cache!` (see `documents/migrating-service_api-to-jetstream.adoc`)
 * Explicit escape hatch: callers may still pass `transport: :service_api` or
   `transport: :jetstream` at client initialization or per call (e.g. on
   non-JetStream brokers or when a wildcard audit stream overlaps a Service API
@@ -259,8 +260,9 @@ end
 . End-to-end exactly-once round-trip: `Leopard::Client` -> JetStream stream ->
   `NatsApiServer` (`transport :jetstream`) + `IdempotencyMiddleware` (NATS KV)
   processes duplicate `msg_id:` calls strictly once
-. Documented overlapping cutover: Service API and JetStream listeners sharing an
-  explicit `IdempotencyMiddleware` `namespace:` execute once while the client
+. Versioned migration deduplication: `v1` Service API and `v2` JetStream
+  listeners sharing an explicit `IdempotencyMiddleware` `namespace:` execute an
+  ambiguous cross-version retry strictly once, and stop-then-start cutover
   transitions cleanly via `clear_transport_cache!`
 . Cross-subject `msg_id` reuse in a single wildcard stream fails fast with
   `:duplicate_subject_mismatch` (while retained) or `:duplicate_subject_unverified`
