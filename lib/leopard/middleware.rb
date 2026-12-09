@@ -1,0 +1,126 @@
+# frozen_string_literal: true
+
+require 'dry/monads'
+
+module Rubyists
+  module Leopard
+    # Opt-in base prototype for Rack-style Leopard server and client middlewares.
+    #
+    # Provides `Dry::Monads[:result]` (`Success` / `Failure`), standard `@app` and `@options`
+    # initialization, codec role introspection (`.codec?`), and case-insensitive header helpers
+    # operating uniformly on {MessageWrapper}, {Client::Request}, {Client::Response}, or `Hash`.
+    #
+    # Plain duck-typed middleware classes implementing `initialize(app, ...)` and `#call(env)`
+    # remain fully supported without inheriting from this class.
+    class Middleware
+      include Dry::Monads[:result]
+
+      # @!attribute [r] app
+      #
+      #   @return [#call] Next application or middleware in the stack.
+      # @!attribute [r] options
+      #
+      #   @return [Hash] Configuration options passed when registering this middleware.
+      attr_reader :app, :options
+
+      # Reports whether this middleware class acts as a wire codec (`false` by default).
+      #
+      # @return [Boolean]
+      def self.codec? = false
+
+      # Reports whether a middleware class (or duck-typed callable) declares itself as a codec.
+      #
+      # @param middleware_class [Object] Candidate middleware class or object.
+      #
+      # @return [Boolean] `true` if `middleware_class` responds to `.codec?` and returns `true`.
+      def self.codec_middleware?(middleware_class)
+        middleware_class.respond_to?(:codec?) && middleware_class.codec? == true
+      end
+
+      # Initializes a middleware wrapping `app` with optional positional hash and/or keyword options.
+      #
+      # @param app [#call] Next application or middleware in the stack.
+      # @param options [Hash] Optional configuration hash (accepted from positional `use` calls).
+      # @param kwargs [Hash] Keyword configuration options merged over `options`.
+      #
+      # @return [void]
+      # @raise [ArgumentError] If positional `options` is not a `Hash`.
+      def initialize(app, options = {}, **kwargs)
+        raise ArgumentError, "Expected Hash options, got #{options.class}" unless options.is_a?(Hash)
+
+        @app = app
+        @options = options.merge(kwargs)
+      end
+
+      # Delegates to the wrapped application by default; subclasses override this to wrap execution.
+      #
+      # @param env [MessageWrapper, Client::Request] Inbound server wrapper or outbound client request.
+      #
+      # @return [Dry::Monads::Result]
+      def call(env) = @app.call(env)
+
+      # Reports whether this middleware instance acts as a wire codec.
+      #
+      # @return [Boolean]
+      def codec? = self.class.codec?
+
+      private
+
+      # Reads a header value case-insensitively from `env.headers` (or a `Hash`).
+      #
+      # @param env [Object] Object responding to `#headers`, or a `Hash`.
+      # @param name [String, Symbol] Header name to look up.
+      #
+      # @return [Object, nil] Header value, or `nil` when absent.
+      def header(env, name)
+        hdrs = headers_for(env)
+        return nil unless hdrs
+
+        target = name.to_s
+        pair = hdrs.find { |k, _| k.to_s.casecmp?(target) }
+        pair&.last
+      end
+
+      # Sets a header on `env.headers` (or a `Hash`), replacing any existing case-variant key.
+      #
+      # @param env [Object] Object responding to `#headers`, or a `Hash`.
+      # @param name [String, Symbol] Canonical header name to write.
+      # @param value [Object] Header value to store.
+      #
+      # @return [Object, nil] Written value, or `nil` if `env` has no mutable headers hash.
+      def set_header(env, name, value)
+        hdrs = headers_for(env)
+        return nil unless hdrs
+
+        delete_header(hdrs, name)
+        hdrs[name.to_s] = value
+      end
+
+      # Removes any case-variant of `name` from `env.headers` (or a `Hash`).
+      #
+      # @param env [Object] Object responding to `#headers`, or a `Hash`.
+      # @param name [String, Symbol] Header name to delete.
+      #
+      # @return [Object, nil] Last removed value, or `nil` when absent.
+      def delete_header(env, name)
+        hdrs = headers_for(env)
+        return nil unless hdrs
+
+        target = name.to_s
+        matching_keys = hdrs.keys.select { |k| k.to_s.casecmp?(target) }
+        matching_keys.map { |k| hdrs.delete(k) }.last
+      end
+
+      # Extracts the underlying headers hash from `env` when available.
+      #
+      # @param env [Object] Candidate message wrapper, request, response, or headers `Hash`.
+      #
+      # @return [Hash, nil]
+      def headers_for(env)
+        return env if env.is_a?(Hash)
+
+        env.headers if env.respond_to?(:headers) && env.headers.is_a?(Hash)
+      end
+    end
+  end
+end

@@ -1,9 +1,9 @@
 = ADR: Middleware Prototype and Codec Contract
-:status: Proposed
-:date: 2026-12-08
+:status: Accepted
+:date: 2026-12-09
 
-*Status*: Proposed +
-*Date*: 2026-12-08 +
+*Status*: Accepted +
+*Date*: 2026-12-09 +
 *Reference*: CRY-70 (blocks CRY-71, CRY-72)
 
 == Context

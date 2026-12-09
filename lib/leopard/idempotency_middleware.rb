@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require 'dry/monads'
 require_relative 'errors'
 require_relative 'idempotency/stores/nats_kv'
+require_relative 'middleware'
 
 module Rubyists
   module Leopard
@@ -10,9 +10,7 @@ module Rubyists
     #
     # Defaults to {Idempotency::Stores::NatsKv} and accepts any custom store implementing
     # `#claim`, `#complete`, `#release`, and `#takeover`.
-    class IdempotencyMiddleware
-      include Dry::Monads[:result]
-
+    class IdempotencyMiddleware < Middleware
       # Default lease duration in seconds before an `in_progress` claim is eligible for takeover.
       DEFAULT_LEASE_TTL = 30
 
@@ -27,8 +25,8 @@ module Rubyists
       # @return [void]
       # @raise [ConfigurationError] If `:on_missing_key` or `:lease_ttl` is invalid.
       def initialize(app, options = {}, **kwargs)
-        @app = app
-        @opts = options.merge(kwargs)
+        super
+        @opts = @options
         @store = @opts[:store]
         @lease_ttl = validate_lease_ttl!(@opts.fetch(:lease_ttl, DEFAULT_LEASE_TTL))
         @on_missing_key = validate_missing_key_policy!(@opts.fetch(:on_missing_key, :reject))
