@@ -12,9 +12,39 @@ transports mid-flight. That keeps the runtime path small, predictable, and fail-
 JetStream outages, while relying on standard operational cutover techniques to move endpoints
 safely between transports.
 
-This guide covers the two recommended migration strategies along with the *hard edges* (correctness
-and data-safety invariants you must uphold) and *soft edges* (operational behavior shifts to plan
-for).
+This guide covers choosing the right transport up front, the two recommended migration strategies
+when a move is unavoidable, and the *hard edges* (correctness and data-safety invariants you must
+uphold) and *soft edges* (operational behavior shifts to plan for).
+
+== Best Practice: Choose the Right Transport Up Front
+
+The best transport migration is the one you never have to perform. Pick the transport when the
+endpoint is first designed based on its delivery and durability requirements:
+
+[cols="2,3,3", options="header"]
+|===
+| Characteristic | Start with `:service_api` | Start with `:jetstream`
+
+| *Workload shape*
+| Stateless reads, queries, lookups, and synchronous RPCs where callers simply retry on timeout
+| State mutations, ledger/billing operations, workflows, and events that must not be lost if a worker restarts
+
+| *Delivery guarantee*
+| Best-effort request/reply over core NATS (no broker persistence)
+| Durable persistence with explicit `ack_sync`, `in_progress` heartbeating, `nak` retries, and `IdempotencyMiddleware`
+
+| *Backpressure & buffering*
+| Fails fast with `:no_responders` or `:timeout` if no worker is available
+| Buffers work safely in the stream during deploys, traffic spikes, or downstream outages
+
+| *Return contract*
+| Handler reply returned directly in `response.data`
+| `PubAck` by default, or opt-in durable KV reply (`reply: true`) with cross-pod `#fetch_reply` recovery
+|===
+
+If an endpoint mutates durable state or triggers side effects you cannot afford to drop during a
+pod restart, start on `:jetstream` from day one rather than starting on `:service_api` with plans
+to migrate later.
 
 == Strategy 1: Versioned Subjects (Recommended)
 
