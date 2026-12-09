@@ -228,8 +228,23 @@ module Rubyists
       # @return [Hash, nil]
       def headers_for(env)
         return env if env.is_a?(Hash)
+        return nil unless env.respond_to?(:headers)
 
-        env.headers if env.respond_to?(:headers) && env.headers.is_a?(Hash)
+        hdrs = env.headers
+        return hdrs if hdrs.is_a?(Hash)
+
+        warn_non_hash_headers(hdrs) unless hdrs.nil?
+        nil
+      end
+
+      # Logs a warning when an envelope exposes a non-Hash `#headers` value.
+      #
+      # @param hdrs [Object] Unexpected non-Hash headers value.
+      #
+      # @return [void]
+      def warn_non_hash_headers(hdrs)
+        logger = Rubyists::Leopard.respond_to?(:logger) ? Rubyists::Leopard.logger : nil
+        logger.warn("Ignoring non-Hash headers (#{hdrs.class}) in #{self.class}") if logger.respond_to?(:warn)
       end
     end
   end

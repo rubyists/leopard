@@ -61,23 +61,25 @@ module Rubyists
       def normalize_failure_payload(failure)
         return failure unless failure.is_a?(Hash)
 
-        sym = failure.transform_keys(&:to_sym)
-        {
-          code: (sym[:code] || '500').to_s,
-          description: (sym[:description] || sym[:error] || '').to_s,
-          data: serialize_error_data(sym[:data]),
-        }
+        sym = failure.transform_keys { |k| k.respond_to?(:to_sym) ? k.to_sym : k }
+        desc = sym.values_at(:description, :error, :message).compact.first || failure
+        { code: (sym[:code] || '500').to_s, description: desc.to_s, data: serialize_error_data(sym[:data]) }
       end
 
       # Serializes optional structured error data for `NATS::Service::Request#respond_with_error`.
+      #
+      # Falls back to `data.to_s` if JSON serialization fails (e.g. `Float::NAN` or custom `to_json` errors).
       #
       # @param data [Object, nil] Optional failure data payload.
       #
       # @return [String]
       def serialize_error_data(data)
         return '' if data.nil?
+        return data if data.is_a?(String)
 
-        data.is_a?(String) ? data : JSON.generate(data)
+        JSON.generate(data)
+      rescue StandardError
+        data.to_s
       end
 
       # Responds to a request with an exception payload after an unhandled error.

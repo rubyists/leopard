@@ -49,10 +49,7 @@ module Rubyists
       #
       # @return [Object] Bound `NATS::KeyValue` instance.
       def self.fetch_bucket(jetstream, bucket:, ttl:)
-        @cache_mutex.synchronize do
-          buckets = (@bucket_cache[jetstream] ||= {})
-          buckets[bucket] ||= bind_or_create_bucket(jetstream, bucket:, ttl:)
-        end
+        @cache_mutex.synchronize { (@bucket_cache[jetstream] ||= {})[bucket] ||= bind_or_create_bucket(jetstream, bucket:, ttl:) }
       end
 
       # Binds an existing KV bucket or creates one when missing, rebinding cleanly on concurrent creation.
@@ -120,8 +117,7 @@ module Rubyists
       #
       # @return [Integer, nil] Written KV revision, or `nil` when no reply was requested or headers were invalid.
       def write_success(wrapper, data, bucket: nil, ttl: nil)
-        envelope = { 'status' => 'ok', 'headers' => reply_headers_for(wrapper) }.merge(data_fields(data))
-        write_envelope(wrapper, envelope, bucket:, ttl:)
+        write_envelope(wrapper, { 'status' => 'ok', 'headers' => reply_headers_for(wrapper) }.merge(data_fields(data)), bucket:, ttl:)
       end
 
       # Writes a terminal `Failure` payload to NATS KV when `Leopard-Reply-Key` is present.
@@ -166,8 +162,19 @@ module Rubyists
         return ['500', failure.message, nil] if failure.is_a?(Exception)
         return ['500', failure.to_s, failure] unless failure.is_a?(Hash)
 
-        sym = failure.transform_keys(&:to_sym)
-        [(sym[:code] || '500').to_s, (sym[:description] || sym[:error] || failure).to_s, sym.fetch(:data, failure)]
+        extract_hash_failure(failure)
+      end
+
+      # Normalizes a Hash failure into `(code, description, data)` while stripping internal `:terminal` control flags.
+      #
+      # @param failure [Hash] Raw failure hash.
+      #
+      # @return [Array(String, String, Object)]
+      def extract_hash_failure(failure)
+        sym = failure.transform_keys { |k| k.respond_to?(:to_sym) ? k.to_sym : k }.except(:terminal)
+        desc = sym.values_at(:description, :error, :message).compact.first || sym
+        data = sym.fetch(:data) { sym.except(:code, :description, :error, :message).then { |r| r.empty? ? nil : r } }
+        [(sym[:code] || '500').to_s, desc.to_s, data]
       end
 
       # Validates reply target headers and writes a JSON-encoded envelope to NATS KV.

@@ -149,6 +149,17 @@ class MiddlewarePrototypeTest < Minitest::Test
     assert_equal %w[x-duck-schema x-sample-schema], mw.declared_response_headers(chain)
   end
 
+  def test_non_hash_headers_logs_warning_and_returns_nil
+    warnings = []
+    fake_logger = Object.new.tap { |l| l.define_singleton_method(:warn) { |msg| warnings << msg } }
+    env = Struct.new(:headers).new(['not-a-hash'])
+    mw = HeaderInspectingMiddleware.new(->(e) { Success(e) })
+
+    Rubyists::Leopard.stub(:logger, fake_logger) { mw.call(env) }
+
+    assert_match(/Ignoring non-Hash headers \(Array\)/, warnings.first)
+  end
+
   private
 
   def build_non_codec_stacks

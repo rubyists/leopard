@@ -226,7 +226,7 @@ module Rubyists
         { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **hdrs }
       end
 
-      # Replaces allowlisted response headers on `wrapper` with the cached ones, leaving all other headers untouched.
+      # Restores cached allowlisted response headers onto `wrapper` without disturbing keys absent from the cache.
       #
       # @param wrapper [Object] Wrapped message for the replayed delivery.
       # @param cached_headers [Hash, nil] Cached allowlisted response headers.
@@ -236,7 +236,6 @@ module Rubyists
         hdrs = headers_for(wrapper)
         return unless hdrs && cached_headers.is_a?(Hash)
 
-        hdrs.delete_if { |name, _| Middleware.safe_response_header?(name, extra: @extra_headers) }
         cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k, extra: @extra_headers) }
       end
 

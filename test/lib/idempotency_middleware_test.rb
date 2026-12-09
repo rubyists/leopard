@@ -177,6 +177,16 @@ class IdempotencyMiddlewareTest < Minitest::Test
         'Leopard-Tenant', 'Leopard-Notify-Subject', 'Set-Cookie', 'X-Debug')
   end
 
+  def test_replay_preserves_retry_allowlisted_header_when_cache_has_no_replacement
+    w1 = Struct.new(:msg_id, :data, :metadata, :raw, :headers).new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1' })
+    w2 = Struct.new(:msg_id, :data, :metadata, :raw, :headers)
+      .new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1', 'Content-Type' => 'application/json' })
+    app = build_middleware { |_| Success('ok') }
+    [w1, w2].each { |w| app.call(w) }
+
+    assert_equal 'application/json', w2.headers['Content-Type']
+  end
+
   private
 
   def run_codec_header_replay

@@ -64,4 +64,25 @@ class NatsRequestReplyCallbacksTest < Minitest::Test
     wrapper.verify
     @logger.verify
   end
+
+  def test_hash_failure_falls_back_to_message_and_handles_non_symbolizable_keys_and_unserializable_data
+    cases = [
+      [{ message: 'boom' }, { code: '500', description: 'boom', data: '' }],
+      [{ 1 => 'x' }, { code: '500', description: { 1 => 'x' }.to_s, data: '' }],
+      [{ code: '422', error: 'nan', data: { v: Float::NAN } }, { code: '422', description: 'nan', data: { v: Float::NAN }.to_s }],
+    ]
+
+    cases.each { |failure, expected| assert_normalized_failure(failure, expected) }
+  end
+
+  private
+
+  def assert_normalized_failure(failure, expected)
+    wrapper = Minitest::Mock.new
+    wrapper.expect(:respond_with_error, nil, [expected])
+    @logger.expect(:error, nil, ['Error processing message: ', failure])
+    @callbacks[:on_failure].call(wrapper, Dry::Monads::Result::Failure.new(failure))
+    wrapper.verify
+    @logger.verify
+  end
 end

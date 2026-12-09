@@ -213,6 +213,17 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
     assert_equal %i[write_failure term], events
   end
 
+  def test_terminal_failure_naks_when_durable_reply_write_fails
+    events = []
+    failing_store = Object.new.tap { |s| s.define_singleton_method(:write_failure) { |*, **| raise 'kv timeout' } }
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: failing_store)
+      .callbacks_for(endpoint, max_deliver: -1)
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), missing_key_rejection)
+
+    assert_equal %i[nak], events
+    assert_match(/Failed to write durable JetStream error reply/, @logged.first.first)
+  end
+
   private
 
   def missing_key_rejection

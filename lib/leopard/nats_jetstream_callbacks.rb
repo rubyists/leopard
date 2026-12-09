@@ -77,12 +77,12 @@ module Rubyists
       # @return [void]
       def handle_failure(wrapper, result, endpoint, max_deliver)
         terminal = terminal_failure?(result.failure)
-        write_best_effort_reply(wrapper) do
+        reply_ok = write_best_effort_reply(wrapper) do
           next if result.failure == :in_progress || (!terminal && !final_delivery?(wrapper, max_deliver))
 
           @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
         end
-        terminal ? reject_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
+        terminal && reply_ok ? reject_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
       end
 
       # Reports whether a failure payload explicitly marks a permanent, non-retryable rejection.
@@ -111,18 +111,20 @@ module Rubyists
         term_message(wrapper, error)
       end
 
-      # Executes a terminal error-reply write without blocking `nak` or `term` if KV is unavailable.
+      # Executes a terminal error-reply write without raising if KV is unavailable.
       #
       # @param wrapper [MessageWrapper] Wrapped JetStream message.
       # @yield Performs the KV reply write.
       #
-      # @return [void]
+      # @return [Boolean] `true` when skipped or written cleanly, `false` if KV persistence raised.
       def write_best_effort_reply(wrapper)
-        return unless reply_enabled?(wrapper)
+        return true unless reply_enabled?(wrapper)
 
         yield
+        true
       rescue StandardError => e
         @logger.error 'Failed to write durable JetStream error reply: ', e
+        false
       end
 
       # Reports whether durable reply persistence is configured and supported for `wrapper`.

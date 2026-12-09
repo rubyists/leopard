@@ -12,8 +12,7 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
     @warnings = []
     @buckets = {}
     @jetstream = build_fake_jetstream
-    @logger = Object.new
-    @logger.define_singleton_method(:warn) { |*args, **kw| @warnings_ref << [args, kw] }
+    @logger = Object.new.tap { |l| l.define_singleton_method(:warn) { |*a, **kw| @warnings_ref << [a, kw] } }
     @logger.instance_variable_set(:@warnings_ref, @warnings)
     @store = Rubyists::Leopard::NatsJetstreamReplyStore.new(jetstream: @jetstream, logger: @logger)
   end
@@ -46,6 +45,18 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
 
     assert_equal ['error', '422', 'bad amount', { 'field' => 'amount' }], first.values_at('status', 'code', 'description', 'data')
     assert_equal %w[error 500], second.values_at('status', 'code')
+  end
+
+  def test_terminal_failure_envelope_omits_terminal_flag_and_avoids_duplicating_code_or_description
+    wrapper = build_wrapper('Leopard-Reply-Key' => 'cli1.msg-term')
+    @store.write_failure(wrapper, { code: '400', error: 'missing idempotency key', terminal: true })
+    @store.write_failure(wrapper, { 'code' => '400', 'description' => 'bad frame', 'terminal' => true })
+
+    first, second = @puts.map { |entry| JSON.parse(entry[2]) }
+
+    assert_equal ['error', '400', 'missing idempotency key', nil], first.values_at('status', 'code', 'description', 'data')
+    assert_equal ['error', '400', 'bad frame', nil], second.values_at('status', 'code', 'description', 'data')
+    refute first.key?('terminal') || second.key?('terminal')
   end
 
   def test_ignores_invalid_bucket_or_key_with_warning
@@ -96,10 +107,7 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
     }
   end
 
-  def build_wrapper(headers)
-    raw = Struct.new(:data, :header).new('{}', headers)
-    Rubyists::Leopard::MessageWrapper.new(raw)
-  end
+  def build_wrapper(headers) = Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', headers))
 
   def build_fake_jetstream
     puts_ref = @puts
@@ -114,8 +122,6 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
   end
 
   def build_fake_kv(name, puts_ref)
-    kv = Object.new
-    kv.define_singleton_method(:put) { |key, value| (puts_ref << [name, key, value]) && puts_ref.size }
-    kv
+    Object.new.tap { |kv| kv.define_singleton_method(:put) { |key, value| (puts_ref << [name, key, value]) && puts_ref.size } }
   end
 end
