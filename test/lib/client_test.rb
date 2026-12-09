@@ -293,7 +293,28 @@ class LeopardClientCutoverAndDedupTest < Minitest::Test
       [multi.failure?, multi.failure.code, single.success?, single.value!.data[:duplicate]]
   end
 
+  def test_auto_mode_pre_publish_kv_no_responders_does_not_migrate_to_service_api
+    sent = false
+    probes = 0
+    client = build_auto_kv_failure_client(-> { probes += 1 }, -> { sent = true })
+
+    result = client.call('orders.charge', { amount: 10 }, msg_id: 'ord-1', reply: true)
+
+    assert_equal [false, 1, :transport_error], [sent, probes, result.failure.code]
+  end
+
   private
+
+  def build_auto_kv_failure_client(on_probe, on_send)
+    kv = Object.new.tap { |k| k.define_singleton_method(:get) { |_| raise NATS::IO::NoRespondersError, 'kv down' } }
+    js = Object.new
+    js.define_singleton_method(:find_stream_name_by_subject) { |_| on_probe.call == 1 ? 'ORDERS' : raise(NATS::JetStream::Error::NotFound) }
+    js.define_singleton_method(:key_value) { |_| kv }
+    nc = Object.new
+    nc.define_singleton_method(:jetstream) { js }
+    nc.define_singleton_method(:request) { |*, **| on_send.call && Struct.new(:data, :header).new('{"ok":true}', {}) }
+    Rubyists::Leopard::Client.new(client: nc, transport: :auto, logger: @logger)
+  end
 
   def build_deleted_dup_client(subjects)
     ack = NATS::JetStream::PubAck.new(stream: 'ORDERS', seq: 1, duplicate: true)

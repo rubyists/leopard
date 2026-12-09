@@ -113,10 +113,12 @@ module Rubyists
         #
         # @return [Dry::Monads::Result]
         def dispatch_jetstream_auto(request, headers)
-          msg = @client.request(request.subject, Wire.serialize(request.payload), header: headers, timeout: request.timeout)
+          msg = begin
+            @client.request(request.subject, Wire.serialize(request.payload), header: headers, timeout: request.timeout)
+          rescue NATS::IO::NoRespondersError
+            raise NATS::JetStream::Error::NoStreamResponse, 'nats: no response from stream'
+          end
           decode_jetstream_reply(request, msg)
-        rescue NATS::IO::NoRespondersError
-          raise NATS::JetStream::Error::NoStreamResponse, 'nats: no response from stream'
         end
 
         # Classifies a raw reply received on an `:auto` JetStream dispatch.
@@ -158,10 +160,9 @@ module Rubyists
         #
         # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
         def dispatch_service_api(request)
-          outbound_headers = @mode == :auto ? Wire.jetstream_publish_args(request).first : request.headers
-          msg = @client.request(request.subject, Wire.serialize(request.payload), header: outbound_headers, timeout: request.timeout)
-          headers = msg.header.to_h
-          Wire.service_error?(headers) ? Wire.service_error_failure(request, msg, headers) : decode_service_api_reply(request, msg, headers)
+          hdrs = @mode == :auto ? Wire.jetstream_publish_args(request).first : request.headers
+          msg = @client.request(request.subject, Wire.serialize(request.payload), header: hdrs, timeout: request.timeout)
+          Wire.service_error?(h = msg.header.to_h) ? Wire.service_error_failure(request, msg, h) : decode_service_api_reply(request, msg, h)
         end
 
         # Decodes a non-error Service API reply, normalizing confirmed JetStream PubAcks or API errors on zero-gap cutover.
@@ -217,8 +218,7 @@ module Rubyists
         # @return [Dry::Monads::Result]
         def fallback_after_migration(request, original_result)
           re_resolved = re_resolve_attempt(request, original_result.failure.code.to_s, 0)
-          return re_resolved if re_resolved.is_a?(Dry::Monads::Failure)
-          return original_result unless re_resolved
+          return re_resolved.is_a?(Dry::Monads::Failure) ? re_resolved : original_result unless re_resolved.is_a?(Symbol)
 
           request.transport = re_resolved
           dispatch_attempt(request, 0)
