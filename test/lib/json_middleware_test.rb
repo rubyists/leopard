@@ -2,11 +2,13 @@
 
 require 'open3'
 require 'rbconfig'
+require 'zlib'
 require_relative '../helper'
 require Rubyists::Leopard.libroot / 'leopard/json_middleware'
 require Rubyists::Leopard.libroot / 'leopard/client'
 require Rubyists::Leopard.libroot / 'leopard/message_wrapper'
 require Rubyists::Leopard.libroot / 'leopard/nats_api_server'
+require Rubyists::Leopard.libroot / 'leopard/nats_request_reply_callbacks'
 
 class CustomBinaryTestCodec < Rubyists::Leopard::CodecMiddleware
   def call(env) = @app.call(env)
@@ -65,7 +67,34 @@ class JsonMiddlewareServerTest < Minitest::Test
     assert_equal 'application/x-protobuf', wrapper.headers['Content-Type']
   end
 
+  def test_server_decodes_wrapper_data_transformed_by_outer_gunzip_middleware
+    wrapper = build_wrapper(Zlib.gzip('{"zipped":true}'), { 'Content-Type' => 'application/json' })
+    inner = Rubyists::Leopard::JsonMiddleware.new(->(w) { Success(w.data) })
+    result = (wrapper.data = Zlib.gunzip(wrapper.data)) && inner.call(wrapper)
+
+    assert_equal [Success('{"zipped":true}'), { 'zipped' => true }], [result, wrapper.data]
+  end
+
+  def test_unencoded_hash_with_text_plain_replies_500_on_server_and_raises_type_error_on_client
+    err = run_text_plain_server_hash_reply
+    client = Rubyists::Leopard::Client.new(client: Object.new, transport: :service_api).use(Rubyists::Leopard::JsonMiddleware)
+
+    assert_equal '500', err[:code]
+    assert_raises(TypeError) { client.call(:echo, { a: 1 }, headers: { 'Content-Type' => 'text/plain' }) }
+  end
+
   private
+
+  def run_text_plain_server_hash_reply
+    replied = nil
+    raw = Struct.new(:data, :header).new('hi', { 'Content-Type' => 'text/plain' })
+    raw.define_singleton_method(:respond_with_error) { |payload| replied = payload }
+    wrapper = Rubyists::Leopard::MessageWrapper.new(raw)
+    result = Rubyists::Leopard::JsonMiddleware.new(->(_) { Success(a: 1) }).call(wrapper)
+    Rubyists::Leopard::NatsRequestReplyCallbacks.new(logger: Object.new, failure_log_policy: ->(_) {}).callbacks[:on_success]
+      .call(wrapper, result)
+    replied
+  end
 
   def build_wrapper(body, headers = {})
     Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new(body, headers))

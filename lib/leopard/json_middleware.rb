@@ -119,13 +119,13 @@ module Rubyists
         @app.call(wrapper).fmap { |value| encode_server_output(wrapper, value) }
       end
 
-      # Parses `wrapper.raw.data` as JSON into `wrapper.data`, rejecting on parse errors when `strict: true`.
+      # Parses `wrapper.data` as JSON into `wrapper.data`, rejecting on parse errors when `strict: true`.
       #
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [Dry::Monads::Failure, nil] Terminal rejection when `strict: true` and parsing fails, else `nil`.
       def decode_server_input(wrapper)
-        raw = raw_server_body(wrapper)
+        raw = server_input_body(wrapper)
         return nil unless raw.is_a?(String) && !raw.empty?
 
         wrapper.data = JSON.parse(raw, symbolize_names: @symbolize_names)
@@ -134,13 +134,13 @@ module Rubyists
         @strict ? reject("Invalid JSON payload: #{e.message}") : nil
       end
 
-      # Extracts raw inbound wire data from a mutable server `wrapper` when available.
+      # Extracts the current inbound payload from `wrapper.data` so outer middleware transforms (e.g. gunzip) are respected.
       #
       # @param wrapper [Object] Candidate server wrapper.
       #
       # @return [Object, nil]
-      def raw_server_body(wrapper)
-        wrapper.raw.data if wrapper.respond_to?(:data=) && wrapper.respond_to?(:raw) && wrapper.raw.respond_to?(:data)
+      def server_input_body(wrapper)
+        wrapper.data if wrapper.respond_to?(:data=) && wrapper.respond_to?(:data)
       end
 
       # Serializes a non-String `Success` payload to JSON and stamps `Content-Type: application/json` when omitted.

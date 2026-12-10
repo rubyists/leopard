@@ -55,10 +55,8 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
     assert_equal 'ok', msg.responded_payload
   end
 
-  it 'coerces non-string payloads with to_s when responding without a codec' do
-    wrapper.respond(:ok)
-
-    assert_equal 'ok', msg.responded_payload
+  it 'raises TypeError when responding with an unencoded non-string payload' do
+    assert_raises(TypeError) { wrapper.respond(foo: 2) }
   end
 
   it 'responds with error' do

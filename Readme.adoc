@@ -242,7 +242,8 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
   temporarily auto-attaches `JsonMiddleware` when no codec middleware is registered (prepended
   outermost on server stacks, appended innermost on client stacks) and emits a one-time deprecation
   warning; register `use Rubyists::Leopard::JsonMiddleware` (or another `CodecMiddleware` such as
-  `leopard-protobuf`) explicitly before `1.0.0`
+  `leopard-protobuf`) explicitly before `1.0.0`. Register codecs first on servers; middleware
+  registered before the codec sees raw bytes in `msg.data`
 
 [source,ruby]
 ----

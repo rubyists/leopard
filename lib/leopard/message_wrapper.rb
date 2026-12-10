@@ -77,14 +77,17 @@ module Rubyists
         raise
       end
 
-      # Sends a wire-encoded payload back to the requester (codec middleware owns encoding non-String objects).
+      # Sends a wire-encoded `String` payload back to the requester (codec middleware owns encoding non-Strings).
       #
-      # @param payload [String, #to_s] Wire payload to respond with.
+      # @param payload [String] Wire-encoded payload to respond with.
       #
       # @return [void]
+      # @raise [TypeError] If `payload` is not a `String`.
       def respond(payload)
+        raise TypeError, "Unencoded non-String payload (#{payload.class}): register a CodecMiddleware" unless payload.is_a?(String)
+
         raw.header = headers unless headers.empty?
-        raw.respond(payload.is_a?(String) ? payload : payload.to_s)
+        raw.respond(payload)
       end
 
       # @param err [Object] The error payload to respond with.

@@ -41,15 +41,17 @@ module Rubyists
           [headers, extra]
         end
 
-        # Coerces an outbound wire payload to a `String`, leaving codec-encoded bytes untouched.
+        # Validates an outbound wire payload is `nil` or a `String`, raising `TypeError` for unencoded objects.
         #
-        # @param payload [String, nil, #to_s] Outbound payload prepared by codec middleware.
+        # @param payload [String, nil] Outbound payload prepared by codec middleware.
         #
         # @return [String] Wire payload bytes.
+        # @raise [TypeError] If `payload` is neither `nil` nor a `String`.
         def serialize(payload)
           return '' if payload.nil?
+          return payload if payload.is_a?(String)
 
-          payload.is_a?(String) ? payload : payload.to_s
+          raise TypeError, "Unencoded non-String payload (#{payload.class}): register a CodecMiddleware"
         end
 
         # Reports whether response headers indicate a NATS Service API error reply.
