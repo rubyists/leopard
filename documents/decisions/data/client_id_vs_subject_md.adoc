@@ -1,6 +1,8 @@
 = Durable Reply Key Comparison: `<client_id>.<msg_id>` vs `<subject>.<msg_id>`
 :date: 2026-12-07
 
+*Date*: {date}
+
 Empirical speed, fan-out scaling, and accuracy comparison backing `documents/decisions/accepted/deterministic-reply-key-and-core-nats-notify.adoc` (superseding key-scoping and KV watcher decisions in `documents/decisions/accepted/reply-in-a-key-for-durability.adoc`).
 
 == Test Environment

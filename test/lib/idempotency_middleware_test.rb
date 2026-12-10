@@ -2,6 +2,7 @@
 
 require 'dry/monads'
 require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/codec_middleware'
 require Rubyists::Leopard.libroot / 'leopard/idempotency_middleware'
 require Rubyists::Leopard.libroot / 'leopard/message_processor'
 
@@ -134,7 +135,9 @@ class IdempotencyMiddlewareTest < Minitest::Test
   end
 
   def test_missing_key_policy_rejects_by_default_and_allows_passthrough
-    assert_predicate build_middleware { |_| Success(:ok) }.call(build_wrapper(msg_id: nil)), :failure?
+    result = build_middleware { |_| Success(:ok) }.call(build_wrapper(msg_id: nil))
+
+    assert_equal Failure(code: '400', error: 'missing idempotency key', terminal: true), result
     assert_equal Success(:ok), build_middleware(on_missing_key: :passthrough) { |_| Success(:ok) }.call(build_wrapper(msg_id: nil))
   end
 
@@ -158,6 +161,64 @@ class IdempotencyMiddlewareTest < Minitest::Test
     results = [nil, meta].map { |m| app.call(build_wrapper(msg_id: 'cut-1', metadata: m, raw:)) }
 
     assert_equal [1, [Success('once'), Success('once')]], [calls, results]
+  end
+
+  def test_replay_restores_only_allowlisted_response_headers_without_leaking_caller_or_arbitrary_headers
+    calls, r1, r2, w2 = run_codec_header_replay
+    expected_cached = {
+      'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip',
+      'Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Msgpack-Schema' => 'OrderV2'
+    }
+
+    assert_equal [1, Success("\x08\x96\x01".b), Success("\x08\x96\x01".b)], [calls, r1, r2]
+    assert_equal expected_cached, @store.records['op-1'][:value]['headers']
+    assert_equal ['google.protobuf.Timestamp', 'gzip', 'OrderV2', 'Bearer BOB', 't2', 'tenant-B', '_INBOX.podB.2', nil, nil],
+      w2.headers.values_at('Leopard-Proto-Type', 'Content-Encoding', 'X-Msgpack-Schema', 'Authorization', 'traceparent',
+        'Leopard-Tenant', 'Leopard-Notify-Subject', 'Set-Cookie', 'X-Debug')
+  end
+
+  def test_replay_preserves_retry_allowlisted_header_when_cache_has_no_replacement
+    w1 = Struct.new(:msg_id, :data, :metadata, :raw, :headers).new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1' })
+    w2 = Struct.new(:msg_id, :data, :metadata, :raw, :headers)
+      .new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1', 'Content-Type' => 'application/json' })
+    app = build_middleware { |_| Success('ok') }
+    [w1, w2].each { |w| app.call(w) }
+
+    assert_equal 'application/json', w2.headers['Content-Type']
+  end
+
+  private
+
+  def run_codec_header_replay
+    calls = 0
+    wrappers = [
+      codec_wrapper('op-1', '_INBOX.podA.1', 'Bearer ALICE', 't1', 'tenant-A'),
+      codec_wrapper('op-1', '_INBOX.podB.2', 'Bearer BOB', 't2', 'tenant-B'),
+    ]
+    codec = DeclaredHeaderTestCodec.new(->(_) { (calls += 1) && Success("\x08\x96\x01".b) })
+    app = Rubyists::Leopard::IdempotencyMiddleware.new(codec, store: @store, clock: @clock)
+    r1, r2 = wrappers.map { |w| app.call(w) }
+    [calls, r1, r2, wrappers.last]
+  end
+
+  def codec_wrapper(msg_id, notify_subject, auth, trace, tenant)
+    hdrs = {
+      'Nats-Msg-Id' => msg_id, 'Leopard-Notify-Subject' => notify_subject, 'Authorization' => auth, 'traceparent' => trace,
+      'Leopard-Tenant' => tenant, 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'google.protobuf.Duration'
+    }
+    Struct.new(:msg_id, :data, :metadata, :raw, :headers).new(msg_id, '', nil, Object.new, hdrs)
+  end
+end
+
+class DeclaredHeaderTestCodec < Rubyists::Leopard::CodecMiddleware
+  def self.response_headers = %w[X-Msgpack-Schema]
+
+  def call(wrapper)
+    @app.call(wrapper).fmap do |bytes|
+      wrapper.headers.merge!('Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'Content-Encoding' => 'gzip',
+        'X-Msgpack-Schema' => 'OrderV2', 'Set-Cookie' => 'session=ALICE', 'X-Debug' => '1')
+      bytes
+    end
   end
 end
 

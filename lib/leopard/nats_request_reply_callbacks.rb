@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'json'
+
 module Rubyists
   module Leopard
     # Maps Leopard handler outcomes to request/reply response behavior.
@@ -40,7 +42,7 @@ module Rubyists
         wrapper.respond(result.value!)
       end
 
-      # Responds to a failed request with the failure payload.
+      # Responds to a failed request with the normalized failure payload.
       #
       # @param wrapper [MessageWrapper] Wrapped request message.
       # @param result [Dry::Monads::Failure] Failed handler result.
@@ -48,7 +50,36 @@ module Rubyists
       # @return [void]
       def respond_with_failure(wrapper, result)
         @failure_log_policy.call(result.failure)
-        wrapper.respond_with_error(result.failure)
+        wrapper.respond_with_error(normalize_failure_payload(result.failure))
+      end
+
+      # Normalizes Hash failures into the `{ code:, description:, data: }` shape expected by `NATS::Service::ErrorWrapper`.
+      #
+      # @param failure [Object] Unwrapped failure payload.
+      #
+      # @return [Object]
+      def normalize_failure_payload(failure)
+        return failure unless failure.is_a?(Hash)
+
+        sym = failure.transform_keys { |k| k.respond_to?(:to_sym) ? k.to_sym : k }
+        desc = sym.values_at(:description, :error, :message).compact.first || failure
+        { code: (sym[:code] || '500').to_s, description: desc.to_s, data: serialize_error_data(sym[:data]) }
+      end
+
+      # Serializes optional structured error data for `NATS::Service::Request#respond_with_error`.
+      #
+      # Falls back to `data.to_s` if JSON serialization fails (e.g. `Float::NAN` or custom `to_json` errors).
+      #
+      # @param data [Object, nil] Optional failure data payload.
+      #
+      # @return [String]
+      def serialize_error_data(data)
+        return '' if data.nil?
+        return data if data.is_a?(String)
+
+        JSON.generate(data)
+      rescue StandardError
+        data.to_s
       end
 
       # Responds to a request with an exception payload after an unhandled error.

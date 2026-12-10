@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require 'dry/monads'
 require_relative 'errors'
 require_relative 'idempotency/stores/nats_kv'
+require_relative 'middleware'
 
 module Rubyists
   module Leopard
@@ -10,14 +10,15 @@ module Rubyists
     #
     # Defaults to {Idempotency::Stores::NatsKv} and accepts any custom store implementing
     # `#claim`, `#complete`, `#release`, and `#takeover`.
-    class IdempotencyMiddleware
-      include Dry::Monads[:result]
-
+    class IdempotencyMiddleware < Middleware
       # Default lease duration in seconds before an `in_progress` claim is eligible for takeover.
       DEFAULT_LEASE_TTL = 30
 
       # Supported policies when a message has no extractable idempotency key.
       MISSING_KEY_POLICIES = %i[reject passthrough].freeze
+
+      # Terminal failure payload returned when `on_missing_key: :reject` encounters a keyless message.
+      MISSING_KEY_FAILURE = { code: '400', error: 'missing idempotency key', terminal: true }.freeze
 
       # Builds an idempotency middleware instance for Leopard's middleware stack.
       #
@@ -27,12 +28,13 @@ module Rubyists
       # @return [void]
       # @raise [ConfigurationError] If `:on_missing_key` or `:lease_ttl` is invalid.
       def initialize(app, options = {}, **kwargs)
-        @app = app
-        @opts = options.merge(kwargs)
+        super
+        @opts = @options
         @store = @opts[:store]
         @lease_ttl = validate_lease_ttl!(@opts.fetch(:lease_ttl, DEFAULT_LEASE_TTL))
         @on_missing_key = validate_missing_key_policy!(@opts.fetch(:on_missing_key, :reject))
         @clock = @opts.fetch(:clock, -> { Time.now.to_f })
+        @extra_headers = Middleware.declared_response_headers(@app)
       end
 
       # Executes the wrapped handler at most once per namespaced idempotency key.
@@ -122,7 +124,7 @@ module Rubyists
       # @param wrapper [MessageWrapper] Wrapped inbound NATS message.
       #
       # @return [Dry::Monads::Result]
-      def handle_missing_key(wrapper) = @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(error: 'missing idempotency key')
+      def handle_missing_key(wrapper) = @on_missing_key == :passthrough ? @app.call(wrapper) : Failure(MISSING_KEY_FAILURE)
 
       # Returns the configured store or builds a default {Idempotency::Stores::NatsKv} from the message's client.
       #
@@ -137,12 +139,10 @@ module Rubyists
         js = @opts[:jetstream] || (raw.nc.jetstream if raw.respond_to?(:nc) && raw.nc.respond_to?(:jetstream))
         raise ConfigurationError, 'IdempotencyMiddleware requires a :store or JetStream-capable NATS connection' unless js
 
-        store_opts = {
-          bucket: @opts.fetch(:bucket, Idempotency::Stores::NatsKv::DEFAULT_BUCKET),
-          ttl: @opts.fetch(:ttl, Idempotency::Stores::NatsKv::DEFAULT_TTL),
-          bucket_options: @opts.fetch(:bucket_options, {}),
-        }
-        Idempotency::Stores::NatsKv.new(jetstream: js, **store_opts)
+        Idempotency::Stores::NatsKv.new(
+          jetstream: js, bucket: @opts.fetch(:bucket, Idempotency::Stores::NatsKv::DEFAULT_BUCKET),
+          ttl: @opts.fetch(:ttl, Idempotency::Stores::NatsKv::DEFAULT_TTL), bucket_options: @opts.fetch(:bucket_options, {})
+        )
       end
 
       # Handles a delivery whose key already exists in the idempotency store.
@@ -155,11 +155,22 @@ module Rubyists
       # @return [Dry::Monads::Result]
       def handle_existing(store, key, existing, wrapper)
         record = existing[:value]
-        return Success(record['result']) if record['status'] == 'completed'
+        return replay_completed(wrapper, record) if record['status'] == 'completed'
         return Failure(:in_progress) unless @clock.call >= record['expires_at'].to_f
 
         status, payload = store.takeover(key, in_progress_record, token: existing[:token])
         status == :claimed ? execute_owned(store, key, payload, wrapper) : Failure(:in_progress)
+      end
+
+      # Restores cached outgoing response headers onto `wrapper` and returns the cached `Success` result.
+      #
+      # @param wrapper [MessageWrapper] Wrapped inbound NATS message for the duplicate delivery.
+      # @param record [Hash] Completed idempotency store record.
+      #
+      # @return [Dry::Monads::Success]
+      def replay_completed(wrapper, record)
+        restore_response_headers(wrapper, record['headers'])
+        Success(record['result'])
       end
 
       # Runs the downstream handler under an owned claim; never releases the claim if `complete` fails.
@@ -171,9 +182,9 @@ module Rubyists
       #
       # @return [Dry::Monads::Result]
       def execute_owned(store, key, token, wrapper)
-        result = invoke_handler(store, key, token, wrapper)
-        result.is_a?(Dry::Monads::Success) ? store.complete(key, completed_record(result.value!), token:) : store.release(key, token:)
-        result
+        res = invoke_handler(store, key, token, wrapper)
+        res.is_a?(Dry::Monads::Success) ? store.complete(key, completed_record(res.value!, wrapper), token:) : store.release(key, token:)
+        res
       end
 
       # Calls downstream middleware/handler and releases the claim only if downstream raises.
@@ -196,24 +207,37 @@ module Rubyists
       # @param error [StandardError] Rescued exception.
       #
       # @return [Boolean]
-      def retryable_store_error?(error)
-        error.is_a?(Idempotency::StoreError) || (defined?(NATS::Error) && error.is_a?(NATS::Error))
-      end
+      def retryable_store_error?(error) = error.is_a?(Idempotency::StoreError) || (defined?(NATS::Error) && error.is_a?(NATS::Error))
 
       # Builds an `in_progress` claim payload with a lease expiration timestamp.
       #
       # @return [Hash]
-      def in_progress_record
-        now = @clock.call
-        { 'status' => 'in_progress', 'claimed_at' => now, 'expires_at' => now + @lease_ttl }
-      end
+      def in_progress_record = @clock.call.then { |t| { 'status' => 'in_progress', 'claimed_at' => t, 'expires_at' => t + @lease_ttl } }
 
-      # Builds a `completed` record payload carrying the handler result for optional replay.
+      # Builds a `completed` record payload carrying the handler result and allowlisted safe response headers for replay.
       #
       # @param value [Object] Handler `Success` payload.
+      # @param wrapper [MessageWrapper] Wrapped inbound NATS message carrying outbound response headers.
       #
       # @return [Hash]
-      def completed_record(value) = { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value }
+      def completed_record(value, wrapper)
+        raw_hdrs = headers_for(wrapper)
+        hdrs = raw_hdrs ? { 'headers' => Middleware.filter_safe_response_headers(raw_hdrs, extra: @extra_headers) } : {}
+        { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **hdrs }
+      end
+
+      # Restores cached allowlisted response headers onto `wrapper` without disturbing keys absent from the cache.
+      #
+      # @param wrapper [Object] Wrapped message for the replayed delivery.
+      # @param cached_headers [Hash, nil] Cached allowlisted response headers.
+      #
+      # @return [void]
+      def restore_response_headers(wrapper, cached_headers)
+        hdrs = headers_for(wrapper)
+        return unless hdrs && cached_headers.is_a?(Hash)
+
+        cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k, extra: @extra_headers) }
+      end
 
       # Validates the configured missing-key policy.
       #
@@ -223,9 +247,7 @@ module Rubyists
       # @raise [ConfigurationError] If the policy is unsupported.
       def validate_missing_key_policy!(policy)
         sym = policy.respond_to?(:to_sym) ? policy.to_sym : nil
-        return sym if MISSING_KEY_POLICIES.include?(sym)
-
-        raise ConfigurationError, "Invalid on_missing_key policy: #{policy.inspect}"
+        MISSING_KEY_POLICIES.include?(sym) ? sym : raise(ConfigurationError, "Invalid on_missing_key policy: #{policy.inspect}")
       end
 
       # Validates the configured lease TTL.

@@ -611,3 +611,215 @@ class ClientWorkQueueDedupIntegrationTest < Minitest::Test
     end
   end
 end
+
+class ClientMiddlewareContractIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_lowercase_nats_msg_id_rewrite_via_middleware_preserves_jetstream_dedup
+    names = build_names
+    create_stream(names)
+    summary = run_rewritten_dedup_publishes(names)
+
+    assert_equal [false, true, 1], summary
+  end
+
+  def test_codec_reject_returns_400_with_description_on_service_api_and_terms_with_reply_on_jetstream
+    svc_res, js_res, js_attempts = run_codec_rejection_checks
+
+    assert_equal ['400', 'malformed frame'], [svc_res.failure.code, svc_res.failure.description]
+    assert_equal ['400', 'malformed frame', 1], [js_res.failure.code, js_res.failure.description, js_attempts]
+  end
+
+  private
+
+  def run_rewritten_dedup_publishes(names)
+    client = new_client { |c| c.use lowercase_msg_id_middleware }
+    msg_id = "dedup-#{names[:token]}"
+    r1, r2 = Array.new(2) { client.call(names[:subject], { n: 1 }, msg_id:).value!.data[:duplicate] }
+    [r1, r2, @jetstream.stream_info(names[:stream]).state.messages]
+  end
+
+  def run_codec_rejection_checks
+    svc_res = run_service_api_codec_rejection(build_names)
+    js_res, js_attempts = run_jetstream_codec_rejection(build_names)
+    [svc_res, js_res, js_attempts]
+  end
+
+  def run_service_api_codec_rejection(names)
+    klass = build_rejecting_service(names, Queue.new)
+    boot_rejecting_worker(klass, names[:service])
+    new_client.call(names[:subject], 'BAD')
+  end
+
+  def run_jetstream_codec_rejection(names)
+    attempts = Queue.new
+    create_stream(names)
+    @buckets << (bucket = "cli_rej_#{names[:token]}")
+    boot_rejecting_worker(build_rejecting_service(names, attempts, jetstream: true), names[:service])
+    wait_for_js_consumer(names)
+    res = new_client.call(names[:subject], 'BAD', reply: { bucket:, ttl: 60 }, timeout: 2)
+    [res, drain_attempt_count(attempts)]
+  end
+
+  def build_rejecting_service(names, queue, jetstream: false)
+    klass = register_rejecting_class(names[:service])
+    klass.transport :jetstream, fetch_timeout: 0.25 if jetstream
+    klass.use(rejecting_codec_middleware, attempts: queue)
+    opts = jetstream ? { subject: names[:subject], durable: names[:durable] } : { subject: names[:subject] }
+    klass.endpoint(:events, **opts) { |_| Dry::Monads::Success(ok: true) }
+    klass
+  end
+
+  def register_rejecting_class(service_name)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(service_name, klass)
+    @service_classes << klass
+    klass
+  end
+
+  def boot_rejecting_worker(klass, service_name)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: service_name, version: '1.0.0' })
+    @workers << worker
+  end
+
+  def drain_attempt_count(queue)
+    first = Timeout.timeout(WAIT_TIMEOUT) { queue.pop }
+    count = first ? 1 : 0
+    begin
+      Timeout.timeout(0.4) { queue.pop } && (count += 1)
+    rescue Timeout::Error
+      count
+    end
+  end
+
+  def lowercase_msg_id_middleware
+    Class.new(Rubyists::Leopard::Middleware) do
+      def call(req)
+        set_header(req, 'nats-msg-id', header(req, 'Nats-Msg-Id'))
+        @app.call(req)
+      end
+    end
+  end
+
+  def rejecting_codec_middleware
+    Class.new(Rubyists::Leopard::CodecMiddleware) do
+      def call(_wrapper)
+        options[:attempts] << :seen
+        reject('malformed frame')
+      end
+    end
+  end
+end
+
+class ClientTypedCodecReplayIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_idempotency_outside_codec_replays_cached_response_schema_header_and_bytes
+    executions = Queue.new
+    names = build_names
+    @buckets << names[:bucket]
+    first, second = run_typed_codec_replay_calls(names, executions)
+
+    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer ALICE', 't1'], first
+    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer BOB', 't2'], second
+    assert_equal [:ran, true], [Timeout.timeout(WAIT_TIMEOUT) { executions.pop }, executions.empty?]
+  end
+
+  def test_jetstream_durable_reply_propagates_codec_declared_headers_through_use_stack
+    names = build_names
+    reply_bucket = "rep_#{names[:token]}"
+    @buckets.push(names[:bucket], reply_bucket)
+    res = run_jetstream_declared_header_call(names, reply_bucket)
+
+    assert_equal ['OrderV3', "\x08\x96\x01".b, nil, nil],
+      [res.headers['X-Custom-Schema'], res.data.b, res.headers['Authorization'], res.headers['Leopard-Tenant']]
+  end
+
+  private
+
+  def run_jetstream_declared_header_call(names, reply_bucket)
+    create_stream(names)
+    boot_jetstream_declared_header_worker(names, reply_bucket)
+    hdrs = { 'Authorization' => 'Bearer ALICE', 'Leopard-Tenant' => 'tenant-A' }
+    new_client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "js-#{names[:token]}", reply: true, reply_bucket:).value!
+  end
+
+  def boot_jetstream_declared_header_worker(names, reply_bucket)
+    klass = register_typed_class(names[:service])
+    klass.transport :jetstream
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
+    klass.use duck_typed_custom_header_codec
+    klass.endpoint(:events, subject: names[:subject], durable: names[:durable], reply_bucket:) { |_| Dry::Monads::Success("\x08\x96\x01".b) }
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL)
+    @workers << worker
+  end
+
+  def duck_typed_custom_header_codec
+    Class.new do
+      def self.codec? = true
+      def self.response_headers = %w[X-Custom-Schema]
+      def initialize(app) = (@app = app)
+
+      def call(wrapper)
+        @app.call(wrapper).fmap { |b| wrapper.headers.merge!('X-Custom-Schema' => 'OrderV3', 'Leopard-Tenant' => 'leaked') && b }
+      end
+    end
+  end
+
+  def run_typed_codec_replay_calls(names, executions)
+    boot_typed_replay_worker(names, executions)
+    client = new_client
+    [['Bearer ALICE', 't1'], ['Bearer BOB', 't2']].map { |auth, trace| call_typed_replay(client, names, auth, trace) }
+  end
+
+  def call_typed_replay(client, names, auth, trace)
+    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'example.Duration',
+             'Authorization' => auth, 'traceparent' => trace }
+    res = client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "rep-#{names[:token]}").value!
+    [res.headers['Leopard-Proto-Type'], res.data.b, res.headers['Authorization'], res.headers['traceparent']]
+  end
+
+  def boot_typed_replay_worker(names, executions)
+    klass = build_typed_replay_class(names, executions)
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    @workers << worker
+  end
+
+  def build_typed_replay_class(names, executions)
+    klass = register_typed_class(names[:service])
+    klass.use Rubyists::Leopard::IdempotencyMiddleware, bucket: names[:bucket], ttl: 60
+    klass.use typed_schema_codec_middleware
+    klass.endpoint(:events, subject: names[:subject]) { |_| (executions << :ran) && Dry::Monads::Success("\x08\x96\x01".b) }
+    klass
+  end
+
+  def register_typed_class(service_name)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    self.class.const_set(service_name, klass)
+    @service_classes << klass
+    klass
+  end
+
+  def typed_schema_codec_middleware
+    Class.new(Rubyists::Leopard::CodecMiddleware) do
+      def call(wrapper)
+        @app.call(wrapper).fmap do |bytes|
+          set_content_type(wrapper, 'application/x-protobuf')
+          set_header(wrapper, 'Leopard-Proto-Type', 'example.Timestamp')
+          bytes
+        end
+      end
+    end
+  end
+end

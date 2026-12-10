@@ -66,7 +66,8 @@ module Rubyists
         ack_message(wrapper, endpoint)
       end
 
-      # Writes a durable error reply only when retries are exhausted, then negatively acknowledges.
+      # Handles a failed result: terminal failures write any durable reply immediately and call `term`;
+      # retryable failures write a durable reply only when retries are exhausted, then call `nak`.
       #
       # @param wrapper [MessageWrapper] Wrapped JetStream message.
       # @param result [Dry::Monads::Failure] Failed handler result.
@@ -75,12 +76,25 @@ module Rubyists
       #
       # @return [void]
       def handle_failure(wrapper, result, endpoint, max_deliver)
-        write_best_effort_reply(wrapper) do
-          next if result.failure == :in_progress || !final_delivery?(wrapper, max_deliver)
+        terminal = terminal_failure?(result.failure)
+        reply_ok = write_best_effort_reply(wrapper) do
+          next if result.failure == :in_progress || (!terminal && !final_delivery?(wrapper, max_deliver))
 
           @reply_store.write_failure(wrapper, result.failure, bucket: endpoint.reply_bucket, ttl: endpoint.reply_ttl)
         end
-        nak_message(wrapper, result, endpoint)
+        terminal && reply_ok ? reject_message(wrapper, result.failure) : nak_message(wrapper, result, endpoint)
+      end
+
+      # Reports whether a failure payload explicitly marks a permanent, non-retryable rejection.
+      #
+      # Requires the boolean `true` (`terminal: true` or `'terminal' => true`); non-boolean values
+      # such as `'true'` are treated as retryable.
+      #
+      # @param failure [Object] Unwrapped failure payload.
+      #
+      # @return [Boolean]
+      def terminal_failure?(failure)
+        failure.is_a?(Hash) && (failure[:terminal] == true || failure['terminal'] == true)
       end
 
       # Writes a durable error reply (best-effort) before terminating the message.
@@ -97,18 +111,20 @@ module Rubyists
         term_message(wrapper, error)
       end
 
-      # Executes a terminal error-reply write without blocking `nak` or `term` if KV is unavailable.
+      # Executes a terminal error-reply write without raising if KV is unavailable.
       #
       # @param wrapper [MessageWrapper] Wrapped JetStream message.
       # @yield Performs the KV reply write.
       #
-      # @return [void]
+      # @return [Boolean] `true` when skipped or written cleanly, `false` if KV persistence raised.
       def write_best_effort_reply(wrapper)
-        return unless reply_enabled?(wrapper)
+        return true unless reply_enabled?(wrapper)
 
         yield
+        true
       rescue StandardError => e
         @logger.error 'Failed to write durable JetStream error reply: ', e
+        false
       end
 
       # Reports whether durable reply persistence is configured and supported for `wrapper`.
@@ -186,6 +202,18 @@ module Rubyists
       def nak_message(wrapper, result, endpoint)
         @logger.error 'Error processing message: ', result.failure
         endpoint.nak_delay ? wrapper.raw.nak(delay: endpoint.nak_delay) : wrapper.raw.nak
+      end
+
+      # Terminates a JetStream message after a permanent rejection (such as a `terminal: true` codec failure).
+      #
+      # @param wrapper [MessageWrapper] Wrapped JetStream message.
+      # @param failure [Object] Unwrapped terminal failure payload.
+      #
+      # @return [void]
+      def reject_message(wrapper, failure)
+        log_method = @logger.respond_to?(:warn) ? :warn : :error
+        @logger.public_send(log_method, 'Terminating permanently rejected JetStream message: ', failure)
+        wrapper.raw.term
       end
 
       # Terminates a JetStream message after an unhandled exception.

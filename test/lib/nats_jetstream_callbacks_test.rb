@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../helper'
+require Rubyists::Leopard.libroot / 'leopard/idempotency_middleware'
 require Rubyists::Leopard.libroot / 'leopard/message_processor'
 require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_callbacks'
 require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_endpoint'
@@ -180,7 +181,54 @@ class NatsJetstreamCallbacksDurableReplyTest < Minitest::Test
     assert_equal %i[write_error term], events
   end
 
+  def test_terminal_failure_writes_reply_immediately_and_terms_even_with_unlimited_deliveries
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    rejection = Dry::Monads::Result::Failure.new(code: '400', description: 'bad frame', terminal: true)
+
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), rejection)
+
+    assert_equal %i[write_failure term], events
+    assert_match(/Terminating permanently rejected JetStream message/, @logged.first.first)
+  end
+
+  def test_string_terminal_value_remains_retryable_via_nak
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    non_bool = Dry::Monads::Result::Failure.new(code: '400', description: 'bad frame', terminal: 'true')
+
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), non_bool)
+
+    assert_equal %i[nak], events
+  end
+
+  def test_missing_idempotency_key_failure_writes_reply_and_terms_instead_of_retrying
+    events = []
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: tracking_reply_store(events))
+      .callbacks_for(endpoint, max_deliver: -1)
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), missing_key_rejection)
+
+    assert_equal %i[write_failure term], events
+  end
+
+  def test_terminal_failure_naks_when_durable_reply_write_fails
+    events = []
+    failing_store = Object.new.tap { |s| s.define_singleton_method(:write_failure) { |*, **| raise 'kv timeout' } }
+    callbacks = Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: @logger, reply_store: failing_store)
+      .callbacks_for(endpoint, max_deliver: -1)
+    callbacks[:on_failure].call(meta_wrapper(tracking_raw(events), 1), missing_key_rejection)
+
+    assert_equal %i[nak], events
+    assert_match(/Failed to write durable JetStream error reply/, @logged.first.first)
+  end
+
   private
+
+  def missing_key_rejection
+    Rubyists::Leopard::IdempotencyMiddleware.new(->(_) { flunk }, store: Object.new).call(Struct.new(:msg_id, :metadata).new(nil, nil))
+  end
 
   def meta_wrapper(raw, num_delivered)
     Struct.new(:raw, :reply_key, :metadata).new(raw, 'cli1.msg-1', Struct.new(:num_delivered).new(num_delivered))

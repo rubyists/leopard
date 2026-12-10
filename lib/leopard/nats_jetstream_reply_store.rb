@@ -2,6 +2,7 @@
 
 require 'json'
 require_relative 'errors'
+require_relative 'middleware'
 
 module Rubyists
   module Leopard
@@ -34,8 +35,8 @@ module Rubyists
       # Pattern for valid NATS KV keys (must not start or end with `.`).
       VALID_KEY_RE = %r{\A[-/_=.a-zA-Z0-9]+\z}
 
-      # Internal NATS and Leopard header prefixes stripped from durable reply envelopes.
-      INTERNAL_HEADER_PREFIXES = %w[Nats- Leopard-Reply- Leopard-Notify-].freeze
+      # Internal NATS and Leopard header prefixes stripped case-insensitively from durable reply envelopes.
+      INTERNAL_HEADER_PREFIXES = Middleware::INTERNAL_HEADER_PREFIXES
 
       @cache_mutex = Mutex.new
       @bucket_cache = ObjectSpace::WeakMap.new
@@ -48,10 +49,7 @@ module Rubyists
       #
       # @return [Object] Bound `NATS::KeyValue` instance.
       def self.fetch_bucket(jetstream, bucket:, ttl:)
-        @cache_mutex.synchronize do
-          buckets = (@bucket_cache[jetstream] ||= {})
-          buckets[bucket] ||= bind_or_create_bucket(jetstream, bucket:, ttl:)
-        end
+        @cache_mutex.synchronize { (@bucket_cache[jetstream] ||= {})[bucket] ||= bind_or_create_bucket(jetstream, bucket:, ttl:) }
       end
 
       # Binds an existing KV bucket or creates one when missing, rebinding cleanly on concurrent creation.
@@ -80,19 +78,32 @@ module Rubyists
         VALID_BUCKET_RE.match?(bucket.to_s) && !str.empty? && !str.start_with?('.') && !str.end_with?('.') && VALID_KEY_RE.match?(str)
       end
 
+      # Builds a durable reply store when `jetstream` is present, returning `nil` otherwise.
+      #
+      # @param jetstream [Object, nil] Connected `NATS::JetStream` client.
+      # @param logger [#warn, #error] Logger for invalid reply header warnings.
+      # @param extra_response_headers [Array<String>, nil] Optional codec-declared extra allowlisted response headers.
+      #
+      # @return [NatsJetstreamReplyStore, nil]
+      def self.for_jetstream(jetstream, logger, extra_response_headers = nil)
+        new(jetstream:, logger:, extra_response_headers: Array(extra_response_headers)) if jetstream
+      end
+
       # Builds a durable JetStream reply store.
       #
       # @param jetstream [Object] Connected `NATS::JetStream` client.
       # @param logger [#warn, #error] Logger for invalid reply header warnings.
       # @param default_bucket [String] Fallback KV bucket when `Leopard-Reply-Bucket` is omitted.
       # @param default_ttl [Numeric] Fallback bucket TTL in seconds when creating a missing bucket.
+      # @param extra_response_headers [Array<String>] Optional extra allowlisted response headers (from codec `.response_headers`).
       #
       # @return [void]
-      def initialize(jetstream:, logger:, default_bucket: DEFAULT_BUCKET, default_ttl: DEFAULT_TTL)
+      def initialize(jetstream:, logger:, default_bucket: DEFAULT_BUCKET, default_ttl: DEFAULT_TTL, extra_response_headers: [])
         @jetstream = jetstream
         @logger = logger
         @default_bucket = default_bucket.to_s
         @default_ttl = parse_positive_ttl(default_ttl) || DEFAULT_TTL
+        @extra_response_headers = Array(extra_response_headers)
       end
 
       # Writes a successful handler reply envelope to NATS KV when `Leopard-Reply-Key` is present.
@@ -106,8 +117,7 @@ module Rubyists
       #
       # @return [Integer, nil] Written KV revision, or `nil` when no reply was requested or headers were invalid.
       def write_success(wrapper, data, bucket: nil, ttl: nil)
-        envelope = { 'status' => 'ok', 'headers' => reply_headers_for(wrapper) }.merge(data_fields(data))
-        write_envelope(wrapper, envelope, bucket:, ttl:)
+        write_envelope(wrapper, { 'status' => 'ok', 'headers' => reply_headers_for(wrapper) }.merge(data_fields(data)), bucket:, ttl:)
       end
 
       # Writes a terminal `Failure` payload to NATS KV when `Leopard-Reply-Key` is present.
@@ -152,8 +162,19 @@ module Rubyists
         return ['500', failure.message, nil] if failure.is_a?(Exception)
         return ['500', failure.to_s, failure] unless failure.is_a?(Hash)
 
-        sym = failure.transform_keys(&:to_sym)
-        [(sym[:code] || '500').to_s, (sym[:description] || sym[:error] || failure).to_s, sym.fetch(:data, failure)]
+        extract_hash_failure(failure)
+      end
+
+      # Normalizes a Hash failure into `(code, description, data)` while stripping internal `:terminal` control flags.
+      #
+      # @param failure [Hash] Raw failure hash.
+      #
+      # @return [Array(String, String, Object)]
+      def extract_hash_failure(failure)
+        sym = failure.transform_keys { |k| k.respond_to?(:to_sym) ? k.to_sym : k }.except(:terminal)
+        desc = sym.values_at(:description, :error, :message).compact.first || sym
+        data = sym.fetch(:data) { sym.except(:code, :description, :error, :message).then { |r| r.empty? ? nil : r } }
+        [(sym[:code] || '500').to_s, desc.to_s, data]
       end
 
       # Validates reply target headers and writes a JSON-encoded envelope to NATS KV.
@@ -233,14 +254,14 @@ module Rubyists
         nil
       end
 
-      # Returns non-internal headers carried on `wrapper` for inclusion in the reply envelope.
+      # Returns allowlisted safe response/codec headers carried on `wrapper` for inclusion in the reply envelope.
       #
       # @param wrapper [MessageWrapper] Wrapped message.
       #
       # @return [Hash{String => String}]
       def reply_headers_for(wrapper)
-        headers = wrapper.respond_to?(:headers) ? wrapper.headers.to_h : {}
-        headers.reject { |name, _| INTERNAL_HEADER_PREFIXES.any? { |prefix| name.to_s.start_with?(prefix) } }
+        Middleware.filter_safe_response_headers(wrapper.respond_to?(:headers) ? wrapper.headers.to_h : nil,
+          extra: @extra_response_headers)
       end
 
       # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.

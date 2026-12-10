@@ -114,6 +114,7 @@ module Rubyists
         # @param default_options [Hash] Top-level JetStream transport defaults.
         # @param consumer_class [Class] Consumer coordinator class (defaults to {NatsJetstreamConsumer}).
         # @param thread_factory [Class] Thread factory used for consumer and heartbeat loops.
+        # @param extra_response_headers [Array<String>] Optional extra allowlisted response headers from codec `.response_headers`.
         #
         # @return [void]
         def initialize( # rubocop:disable Metrics/ParameterLists
@@ -124,13 +125,15 @@ module Rubyists
           logger:,
           default_options: {},
           consumer_class: NatsJetstreamConsumer,
-          thread_factory: Thread
+          thread_factory: Thread,
+          extra_response_headers: []
         )
           @client = client
           @process_message = process_message
           @logger = logger
           @consumer_class = consumer_class
           @thread_factory = thread_factory
+          @extra_response_headers = Array(extra_response_headers)
           @jetstream_endpoints = endpoints.map { |ep| self.class.build_endpoint(ep, groups:, default_options:) }
           validate_unique_durables!(@jetstream_endpoints)
           @consumer = nil
@@ -142,12 +145,10 @@ module Rubyists
         def start
           return if @jetstream_endpoints.empty?
 
+          extra = @extra_response_headers.empty? ? {} : { extra_response_headers: @extra_response_headers }
           @consumer = @consumer_class.new(
-            jetstream: @client.jetstream,
-            endpoints: @jetstream_endpoints,
-            logger: @logger,
-            process_message: @process_message,
-            thread_factory: @thread_factory,
+            jetstream: @client.jetstream, endpoints: @jetstream_endpoints,
+            logger: @logger, process_message: @process_message, thread_factory: @thread_factory, **extra
           )
           @consumer.start
           @consumer
