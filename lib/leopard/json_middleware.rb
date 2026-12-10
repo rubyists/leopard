@@ -96,6 +96,13 @@ module Rubyists
       # @return [Dry::Monads::Result]
       def call(env) = client_request?(env) ? call_client(env) : call_server(env)
 
+      # Decodes a fetched client reply (`Success(Response)` / `Failure(ErrorResponse)`) without outbound encoding.
+      #
+      # @param result [Dry::Monads::Result] Fetched reply result.
+      #
+      # @return [Dry::Monads::Result]
+      def decode_response(result) = decode_client_result(result)
+
       private
 
       # Reports whether `env` is an outbound client request rather than a server message wrapper.
@@ -111,10 +118,10 @@ module Rubyists
       #
       # @return [Dry::Monads::Result]
       def call_server(wrapper)
-        return @app.call(wrapper) unless json_content_type?(wrapper)
-
-        err = decode_server_input(wrapper)
-        return err if err
+        if json_content_type?(wrapper)
+          err = decode_server_input(wrapper)
+          return err if err
+        end
 
         @app.call(wrapper).fmap { |value| encode_server_output(wrapper, value) }
       end

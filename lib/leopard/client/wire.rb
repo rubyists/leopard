@@ -162,9 +162,33 @@ module Rubyists
         #
         # @return [#call]
         def compose_stack(entries, terminal)
-          entries.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
-            kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
+          entries.reverse_each.reduce(terminal) { |app, entry| instantiate_middleware(app, entry) }
+        end
+
+        # Decodes a fetched durable reply through registered codec middlewares from innermost to outermost
+        # via `#decode_response` without invoking outbound request encoding (`#call`).
+        #
+        # @param entries [Array<Array>] Codec middleware registration tuples `[klass, args, kwargs, blk]`.
+        # @param result [Dry::Monads::Result] Fetched durable reply result.
+        #
+        # @return [Dry::Monads::Result]
+        def decode_reply(entries, result)
+          noop = ->(env) { env }
+          entries.reverse_each.reduce(result) do |current, entry|
+            codec = instantiate_middleware(noop, entry)
+            codec.respond_to?(:decode_response) ? codec.decode_response(current) : current
           end
+        end
+
+        # Instantiates a single client middleware registration tuple around `app`.
+        #
+        # @param app [#call] Downstream middleware or terminal callable.
+        # @param entry [Array] Registration tuple `[klass, args, kwargs, blk]`.
+        #
+        # @return [Object] Instantiated middleware.
+        def instantiate_middleware(app, entry)
+          klass, args, kwargs, blk = entry
+          kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
         end
       end
     end

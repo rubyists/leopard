@@ -139,9 +139,8 @@ module Rubyists
       # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
       def fetch_reply(subject, msg_id, bucket: nil, key: nil)
         full_subject = @prefix ? "#{@prefix}.#{subject}" : subject.to_s
-        request = Request.new(subject: full_subject, payload: nil, headers: {}, transport: :jetstream, msg_id: msg_id.to_s)
         codecs = resolved_middleware.select { |entry| Middleware.codec_middleware?(entry.first) }
-        Wire.compose_stack(codecs, ->(_) { @reply_watcher.fetch(subject: full_subject, msg_id:, bucket:, key:) }).call(request)
+        Wire.decode_reply(codecs, @reply_watcher.fetch(subject: full_subject, msg_id:, bucket:, key:))
       end
 
       # Clears all cached `subject -> transport` mappings.

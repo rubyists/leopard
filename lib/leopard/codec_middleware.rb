@@ -20,6 +20,17 @@ module Rubyists
       # @return [Boolean] Always `true`.
       def self.codec? = true
 
+      # Decodes a fetched durable reply (`Success(Client::Response)` or `Failure(Client::ErrorResponse)`)
+      # without running outbound request encoding.
+      #
+      # Subclasses with client-side response decoding override this hook so {Client#fetch_reply}
+      # can decode stored KV replies without passing a synthetic request through `#call`.
+      #
+      # @param result [Dry::Monads::Result] Fetched durable reply result.
+      #
+      # @return [Dry::Monads::Result]
+      def decode_response(result) = result
+
       private
 
       # Reads the `Content-Type` header case-insensitively from `env`.

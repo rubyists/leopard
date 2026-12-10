@@ -67,6 +67,17 @@ class JsonMiddlewareServerTest < Minitest::Test
     assert_equal 'application/x-protobuf', wrapper.headers['Content-Type']
   end
 
+  def test_server_encodes_json_response_after_binary_upload_request
+    binary = "\x89PNG\r\n".b
+    wrapper = build_wrapper(binary, { 'Content-Type' => 'application/octet-stream' })
+    handler = lambda do |w|
+      w.headers['Content-Type'] = 'application/json'
+      Success(bytes: w.data.bytesize)
+    end
+
+    assert_equal [Success('{"bytes":6}'), binary], [Rubyists::Leopard::JsonMiddleware.new(handler).call(wrapper), wrapper.data]
+  end
+
   def test_server_decodes_wrapper_data_transformed_by_outer_gunzip_middleware
     wrapper = build_wrapper(Zlib.gzip('{"zipped":true}'), { 'Content-Type' => 'application/json' })
     inner = Rubyists::Leopard::JsonMiddleware.new(->(w) { Success(w.data) })
@@ -166,6 +177,16 @@ class JsonMiddlewareClientAndDefaultResolutionTest < Minitest::Test
     result = client.fetch_reply('orders.get', 'msg-1')
 
     assert_equal [0, { 'echo' => 'from-kv' }], [calls, result.value!.data]
+  end
+
+  def test_fetch_reply_uses_decode_response_without_invoking_strict_outbound_call
+    strict_codec = Class.new(Rubyists::Leopard::CodecMiddleware) do
+      def call(req) = req.payload.nil? ? reject('nil outbound payload') : @app.call(req)
+      def decode_response(res) = res.fmap { |r| r.with(data: "decoded:#{r.data}") }
+    end
+    client = Rubyists::Leopard::Client.new(client: Object.new, reply_watcher: fake_reply_watcher('RAW')).use(strict_codec)
+
+    assert_equal 'decoded:RAW', client.fetch_reply('orders.get', 'msg-1').value!.data
   end
 
   private
