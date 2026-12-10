@@ -237,8 +237,10 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
   replies + `term` on JetStream rather than retrying via `nak`); multiple codecs may coexist on a
   stack by handling only matching frames and passing non-matching frames through
 * `Rubyists::Leopard::JsonMiddleware < Rubyists::Leopard::CodecMiddleware`: built-in JSON codec
-  for both server and client stacks (supports `strict: true` to reject malformed JSON with a
-  terminal `400` failure and `symbolize_names: true`). For backwards compatibility, Leopard
+  for both server and client stacks (supports `strict: true` to reject malformed JSON on server
+  requests and client success responses while leaving error response bodies lenient so the original
+  error `code` and `description` are never masked, plus `symbolize_names: true`). For backwards
+  compatibility, Leopard
   temporarily auto-attaches `JsonMiddleware` when no codec middleware is registered (prepended
   outermost on server stacks, appended innermost on client stacks) and emits a one-time deprecation
   warning; register `use Rubyists::Leopard::JsonMiddleware` (or another `CodecMiddleware` such as

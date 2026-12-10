@@ -13,6 +13,10 @@ module Rubyists
     #
     # When no `CodecMiddleware` is explicitly registered on a server or client stack, Leopard temporarily
     # auto-attaches this middleware for backwards compatibility and emits a one-time deprecation warning.
+    #
+    # When `strict: true` is configured, malformed JSON is rejected on server requests and client `Success`
+    # responses only; `Failure(Client::ErrorResponse)` bodies are always decoded leniently (keeping the raw
+    # string on parse failure) so the original error `code` and `description` are never masked.
     class JsonMiddleware < CodecMiddleware
       # Canonical JSON media type stamped when encoding non-String payloads without an explicit `Content-Type`.
       MEDIA_TYPE = 'application/json'
@@ -105,12 +109,12 @@ module Rubyists
 
       private
 
-      # Reports whether `env` is an outbound client request rather than a server message wrapper.
+      # Reports whether `env` is a {Client::Request} rather than a server message wrapper.
       #
       # @param env [Object] Middleware envelope.
       #
       # @return [Boolean]
-      def client_request?(env) = (defined?(Client::Request) && env.is_a?(Client::Request)) || env.respond_to?(:payload=)
+      def client_request?(env) = !!(defined?(Client::Request) && env.is_a?(Client::Request))
 
       # Decodes inbound JSON onto `wrapper.data` and JSON-encodes non-String `Success` results on the server stack.
       #

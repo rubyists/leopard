@@ -36,8 +36,9 @@ Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middl
 
 * `Middleware` provides case-insensitive header lookup (`header(env, name)`), mutation (`set_header(env, name, value)`), and deletion (`delete_header(env, name)`) operating uniformly on `env.headers`
 * `set_header` preserves canonical wire spelling (`Middleware::CANONICAL_HEADERS`) for case-sensitive NATS and Leopard transport headers (`Nats-Msg-Id`, `Nats-Expected-*`, `Nats-Rollup`, `Nats-TTL`, `Nats-Service-Error*`, `Leopard-Reply-*`, `Leopard-Notify-Subject`) so case-variant rewrites never break JetStream deduplication or transport routing
-* Server middlewares read raw wire bytes from `wrapper.raw.data`, assign decoded objects via `wrapper.data = value`, and return transformed outbound values inside `Success(...)`
-* Client middlewares write encoded wire bytes onto `request.payload` and return decoded objects via `Success(response.with(data: decoded))`
+* Server middlewares read inbound payload bytes from `wrapper.data` (initialized from `wrapper.raw.data`, so outer transforms such as decompression are preserved), assign decoded objects via `wrapper.data = value`, and return wire-encoded `String` values inside `Success(...)`
+* Client middlewares write encoded wire bytes onto `request.payload`, return decoded objects via `Success(response.with(data: decoded))`, and optionally override `CodecMiddleware#decode_response(result)` so `Client#fetch_reply` decodes stored durable replies without invoking outbound `#call` encoding
+* Because server codecs encode `Success` payloads into wire `String` bytes before transport callbacks run, JetStream durable KV reply envelopes intentionally store the codec-encoded wire string in `'data'` (e.g. a JSON string with `Content-Type: application/json` for `JsonMiddleware`, or Base64-encoded bytes for binary `ASCII-8BIT` codecs), and `Client#call` / `Client#fetch_reply` decode it symmetrically through registered codecs
 * Binary `ASCII-8BIT` wire payloads are preserved end-to-end across Service API, JetStream durable KV replies, and `IdempotencyMiddleware`
 
 === 4. Codec Role (`CodecMiddleware`)

@@ -6,8 +6,12 @@ require 'zlib'
 require_relative '../helper'
 require Rubyists::Leopard.libroot / 'leopard/json_middleware'
 require Rubyists::Leopard.libroot / 'leopard/client'
+require Rubyists::Leopard.libroot / 'leopard/message_processor'
 require Rubyists::Leopard.libroot / 'leopard/message_wrapper'
 require Rubyists::Leopard.libroot / 'leopard/nats_api_server'
+require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_callbacks'
+require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_endpoint'
+require Rubyists::Leopard.libroot / 'leopard/nats_jetstream_reply_store'
 require Rubyists::Leopard.libroot / 'leopard/nats_request_reply_callbacks'
 
 class CustomBinaryTestCodec < Rubyists::Leopard::CodecMiddleware
@@ -112,6 +116,68 @@ class JsonMiddlewareServerTest < Minitest::Test
   end
 end
 
+class JsonMiddlewareTransportErrorAndEnvelopeTest < Minitest::Test
+  include Dry::Monads[:result]
+
+  def test_server_hash_reply_stores_json_string_data_in_durable_kv_envelope
+    stored = []
+    wrapper = Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', { 'Leopard-Reply-Key' => 'orders.charge.m1' }))
+    result = Rubyists::Leopard::JsonMiddleware.new(->(_) { Success(charged: 50) }).call(wrapper)
+    fake_reply_store(stored).write_success(wrapper, result.value!)
+
+    assert_equal({ 'status' => 'ok', 'headers' => { 'Content-Type' => 'application/json' }, 'data' => '{"charged":50}' },
+      JSON.parse(stored.first))
+  end
+
+  def test_json_generator_error_on_float_nan_routes_to_on_error_for_service_api_and_jetstream
+    svc_err, js_events = run_float_nan_through_message_processor
+
+    assert_instance_of JSON::GeneratorError, svc_err
+    assert_equal %i[write_error term], js_events
+  end
+
+  private
+
+  def run_float_nan_through_message_processor
+    svc_err = nil
+    svc_raw = Struct.new(:data, :header).new('{}', {})
+    svc_raw.define_singleton_method(:respond_with_error) { |e| svc_err = e }
+    nan_processor.process(svc_raw, proc { Success(val: Float::NAN) },
+      Rubyists::Leopard::NatsRequestReplyCallbacks.new(logger: noop_logger).callbacks)
+    [svc_err, run_float_nan_jetstream]
+  end
+
+  def run_float_nan_jetstream
+    events = []
+    js_raw = Struct.new(:data, :header).new('{}', { 'Leopard-Reply-Key' => 'orders.nan.m1' })
+    js_raw.define_singleton_method(:term) { events << :term }
+    nan_processor.process(js_raw, proc { Success(val: Float::NAN) }, js_nan_callbacks(events))
+    events
+  end
+
+  def js_nan_callbacks(events)
+    store = Object.new.tap { |s| s.define_singleton_method(:write_error) { |*, **| events << :write_error } }
+    ep = Rubyists::Leopard::NatsJetstreamEndpoint.new(name: :e, subject: 's', durable: 'd', handler: proc {})
+    Rubyists::Leopard::NatsJetstreamCallbacks.new(logger: noop_logger, reply_store: store).callbacks_for(ep)
+  end
+
+  def nan_processor
+    Rubyists::Leopard::MessageProcessor.new(
+      wrapper_factory: Rubyists::Leopard::MessageWrapper.method(:new),
+      middleware: -> { [[Rubyists::Leopard::JsonMiddleware, [], {}, nil]] },
+      execute_handler: ->(w, blk) { blk.call(w) }, logger: noop_logger
+    )
+  end
+
+  def fake_reply_store(stored)
+    kv = Object.new.tap { |k| k.define_singleton_method(:put) { |_key, val| (stored << val) && 1 } }
+    js = Object.new.tap { |j| j.define_singleton_method(:key_value) { |_| kv } }
+    Rubyists::Leopard::NatsJetstreamReplyStore.new(jetstream: js, logger: noop_logger)
+  end
+
+  def noop_logger = Object.new.tap { |l| l.define_singleton_method(:error) { |*| nil } }
+end
+
 class JsonMiddlewareClientAndDefaultResolutionTest < Minitest::Test
   include Dry::Monads[:result]
 
@@ -143,6 +209,15 @@ class JsonMiddlewareClientAndDefaultResolutionTest < Minitest::Test
     assert_predicate result, :failure?
     assert_instance_of Rubyists::Leopard::Client::ErrorResponse, result.failure
     assert_equal ['400', '{broken'], [result.failure.code, result.failure.data]
+  end
+
+  def test_client_strict_mode_keeps_malformed_service_error_body_lenient
+    req = Rubyists::Leopard::Client::Request.new(subject: 's', payload: nil, headers: {}, transport: :service_api, msg_id: 'm1')
+    err_res = build_error('{not-json')
+    result = Rubyists::Leopard::JsonMiddleware.new(->(_) { Failure(err_res) }, strict: true).call(req)
+
+    assert_equal [true, '422', 'bad', '{not-json'],
+      [result.failure?, result.failure.code, result.failure.description, result.failure.data]
   end
 
   def test_default_resolution_orders_json_correctly_and_warns_once_per_scope
