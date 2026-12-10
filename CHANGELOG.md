@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.2](https://github.com/rubyists/leopard/compare/v0.3.1...v0.3.2) (2026-12-10)
+
+
+### Features
+
+* add Leopard::Client with subject-derived transport and middleware ([#67](https://github.com/rubyists/leopard/issues/67)) ([3c7748f](https://github.com/rubyists/leopard/commit/3c7748fd696d0d2e01a903cc5e99a94c4a28ee9c))
+* add Middleware and CodecMiddleware base prototypes (CRY-70) ([e78d7e9](https://github.com/rubyists/leopard/commit/e78d7e9be6946d2dc4734d8a8e00eb4dfb5ccfae))
+* add pluggable IdempotencyMiddleware defaulting to NATS KV ([#66](https://github.com/rubyists/leopard/issues/66)) ([9aef2b2](https://github.com/rubyists/leopard/commit/9aef2b21a89f9f16d55d4be0ece58ef2a50bb450))
+* add pluggable JetStream transport layer defaulting to Service API ([#65](https://github.com/rubyists/leopard/issues/65)) ([72bcdb4](https://github.com/rubyists/leopard/commit/72bcdb4eccf4c55ed5925515163e1a9846963cef))
+
 ## [0.3.1](https://github.com/rubyists/leopard/compare/v0.3.0...v0.3.1) (2026-10-08)
 
 
