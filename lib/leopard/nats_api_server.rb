@@ -570,11 +570,16 @@ module Rubyists
         def message_processor
           @message_processor ||= MessageProcessor.new(
             wrapper_factory: MessageWrapper.method(:new),
-            middleware: -> { self.class.middleware },
+            middleware: method(:resolved_middleware),
             execute_handler: method(:execute_handler),
             logger:,
           )
         end
+
+        # Returns the active server middleware stack, prepending default {JsonMiddleware} when no codec is registered.
+        #
+        # @return [Array<Array>]
+        def resolved_middleware = JsonMiddleware.resolve_server_stack(self.class.middleware, logger:)
 
         # Executes an endpoint handler within the worker instance context.
         #

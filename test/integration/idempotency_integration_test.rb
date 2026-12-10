@@ -348,7 +348,7 @@ class IdempotencyDurableReplyIntegrationTest < Minitest::Test
 
     reply = publish_and_read(names[:subject], { charge: 50 }, reply_bucket, "cli1.#{names[:token]}")
 
-    assert_equal({ 'status' => 'ok', 'data' => { 'charged' => 50 }, 'headers' => {} }, reply)
+    assert_equal({ 'status' => 'ok', 'data' => '{"charged":50}', 'headers' => { 'Content-Type' => 'application/json' } }, reply)
     assert_equal [1, :failed, :acked], [pop_event(executions), pop_event(ack_attempts), pop_event(ack_attempts)]
     refute_event(executions)
   end
@@ -362,7 +362,7 @@ class IdempotencyDurableReplyIntegrationTest < Minitest::Test
     r1 = publish_and_read(names[:subject], { order_id: 'ord-99', charge: 99 }, reply_bucket, "cli1.#{names[:token]}")
     r2 = publish_and_read(names[:subject], { order_id: 'ord-99', charge: 99 }, reply_bucket, "cli2.#{names[:token]}")
 
-    expected = { 'status' => 'ok', 'data' => { 'charged' => 99 }, 'headers' => {} }
+    expected = { 'status' => 'ok', 'data' => '{"charged":99}', 'headers' => { 'Content-Type' => 'application/json' } }
 
     assert_equal [expected, expected], [r1, r2]
     assert_equal 'ord-99', pop_event(executions)

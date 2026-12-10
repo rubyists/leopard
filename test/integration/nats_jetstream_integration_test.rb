@@ -483,7 +483,7 @@ class NatsJetstreamDurableReplyIntegrationTest < Minitest::Test
     build_worker(names) { |msg| Dry::Monads::Success(echoed: msg.data['amount']) }
     reply = publish_and_read_reply(names, bucket, "cli.#{names[:token]}", { amount: 42 })
 
-    assert_equal({ 'status' => 'ok', 'data' => { 'echoed' => 42 }, 'headers' => {} }, reply)
+    assert_equal({ 'status' => 'ok', 'data' => '{"echoed":42}', 'headers' => { 'Content-Type' => 'application/json' } }, reply)
     wait_for { @jetstream.consumer_info(names[:stream], names[:durable]).num_ack_pending.zero? }
   end
 
@@ -496,7 +496,7 @@ class NatsJetstreamDurableReplyIntegrationTest < Minitest::Test
     publish(names[:subject], { attempt: true }, header: reply_headers(reply_key, bucket))
     reply = wait_for_kv_reply(bucket, reply_key)
 
-    assert_equal({ 'status' => 'ok', 'data' => { 'delivered' => 2 }, 'headers' => {} }, reply)
+    assert_equal({ 'status' => 'ok', 'data' => '{"delivered":2}', 'headers' => { 'Content-Type' => 'application/json' } }, reply)
   end
 
   def test_writes_durable_error_reply_on_unhandled_exception_before_term

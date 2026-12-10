@@ -6,6 +6,7 @@ require_relative 'errors'
 require_relative 'settings'
 require_relative 'middleware'
 require_relative 'codec_middleware'
+require_relative 'json_middleware'
 require_relative 'transports'
 require_relative 'message_wrapper'
 require_relative 'client/request'
@@ -137,7 +138,9 @@ module Rubyists
       #
       # @return [Dry::Monads::Result] `Success(Response)` or `Failure(ErrorResponse)`.
       def fetch_reply(subject, msg_id, bucket: nil, key: nil)
-        @reply_watcher.fetch(subject: @prefix ? "#{@prefix}.#{subject}" : subject.to_s, msg_id:, bucket:, key:)
+        full_subject = @prefix ? "#{@prefix}.#{subject}" : subject.to_s
+        codecs = resolved_middleware.select { |entry| Middleware.codec_middleware?(entry.first) }
+        Wire.decode_reply(codecs, @reply_watcher.fetch(subject: full_subject, msg_id:, bucket:, key:))
       end
 
       # Clears all cached `subject -> transport` mappings.
@@ -246,11 +249,13 @@ module Rubyists
           client: @nc, resolver: @resolver, reply_watcher: @reply_watcher,
           retries: @retries, retry_delay: @retry_delay
         )
-        stack = @middleware.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
-          kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
-        end
-        stack.call(request)
+        Wire.compose_stack(resolved_middleware, terminal).call(request)
       end
+
+      # Returns the active client middleware stack, appending default {JsonMiddleware} when no codec is registered.
+      #
+      # @return [Array<Array>]
+      def resolved_middleware = JsonMiddleware.resolve_client_stack(@middleware, logger: @logger)
 
       # Normalizes an optional prefix string, stripping leading/trailing dots.
       #

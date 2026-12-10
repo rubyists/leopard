@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require 'dry/monads'
-require 'json'
 require_relative 'response'
 
 module Rubyists
@@ -42,40 +41,17 @@ module Rubyists
           [headers, extra]
         end
 
-        # Serializes non-String payloads to JSON; preserves String/binary payloads (such as Protobuf) as-is.
+        # Validates an outbound wire payload is `nil` or a `String`, raising `TypeError` for unencoded objects.
         #
-        # @param payload [Object] Outbound payload.
+        # @param payload [String, nil] Outbound payload prepared by codec middleware.
         #
         # @return [String] Wire payload bytes.
+        # @raise [TypeError] If `payload` is neither `nil` nor a `String`.
         def serialize(payload)
           return '' if payload.nil?
+          return payload if payload.is_a?(String)
 
-          payload.is_a?(String) ? payload : JSON.generate(payload)
-        end
-
-        # Parses JSON response payloads, returning raw String bytes on non-JSON content types or parse failures.
-        #
-        # @param raw [String, nil] Raw response body.
-        # @param headers [Hash] Optional response headers used to skip JSON parsing for binary content types.
-        #
-        # @return [Object] Parsed JSON value or raw String.
-        def parse_data(raw, headers: {})
-          return '' if raw.nil? || raw.empty?
-          return raw unless json_content_type?(headers)
-
-          JSON.parse(raw)
-        rescue JSON::ParserError
-          raw
-        end
-
-        # Reports whether `headers` indicates JSON or omits `Content-Type`.
-        #
-        # @param headers [Hash] Response headers.
-        #
-        # @return [Boolean]
-        def json_content_type?(headers)
-          ct = headers.find { |k, _| k.to_s.casecmp?('content-type') }&.last.to_s.strip
-          ct.empty? || ct.downcase.include?('json')
+          raise TypeError, "Unencoded non-String payload (#{payload.class}): register a CodecMiddleware"
         end
 
         # Reports whether response headers indicate a NATS Service API error reply.
@@ -119,7 +95,7 @@ module Rubyists
         def service_error_failure(request, msg, headers)
           code = headers[ERROR_CODE_HEADER] || '500'
           description = headers[ERROR_HEADER] || 'Service error'
-          failure_response(request, code:, description:, data: parse_data(msg.data, headers:), headers:, raw: msg)
+          failure_response(request, code:, description:, data: msg.data.nil? ? '' : msg.data, headers:, raw: msg)
         end
 
         # Wraps an error outcome in `Dry::Monads::Failure(ErrorResponse)`.
@@ -177,6 +153,42 @@ module Rubyists
         def jetstream_api_failure(request, error)
           failure_response(request, code: (error.err_code || error.code || :jetstream_api_error).to_s,
             description: error.description || error.message, raw: error)
+        end
+
+        # Composes a Rack-style middleware tuple array around `terminal` in reverse registration order.
+        #
+        # @param entries [Array<Array>] Middleware registration tuples `[klass, args, kwargs, blk]`.
+        # @param terminal [#call] Core callable wrapped by the middleware stack.
+        #
+        # @return [#call]
+        def compose_stack(entries, terminal)
+          entries.reverse_each.reduce(terminal) { |app, entry| instantiate_middleware(app, entry) }
+        end
+
+        # Decodes a fetched durable reply through registered codec middlewares from innermost to outermost
+        # via `#decode_response` without invoking outbound request encoding (`#call`).
+        #
+        # @param entries [Array<Array>] Codec middleware registration tuples `[klass, args, kwargs, blk]`.
+        # @param result [Dry::Monads::Result] Fetched durable reply result.
+        #
+        # @return [Dry::Monads::Result]
+        def decode_reply(entries, result)
+          noop = ->(env) { env }
+          entries.reverse_each.reduce(result) do |current, entry|
+            codec = instantiate_middleware(noop, entry)
+            codec.respond_to?(:decode_response) ? codec.decode_response(current) : current
+          end
+        end
+
+        # Instantiates a single client middleware registration tuple around `app`.
+        #
+        # @param app [#call] Downstream middleware or terminal callable.
+        # @param entry [Array] Registration tuple `[klass, args, kwargs, blk]`.
+        #
+        # @return [Object] Instantiated middleware.
+        def instantiate_middleware(app, entry)
+          klass, args, kwargs, blk = entry
+          kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
         end
       end
     end

@@ -35,19 +35,18 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
     assert_equal msg, wrapper.raw
   end
 
-  it 'parses JSON data' do
-    assert_equal({ 'foo' => 1 }, wrapper.data)
+  it 'exposes raw message data directly without implicit JSON parsing' do
+    assert_equal '{"foo":1}', wrapper.data
   end
 
   it 'provides headers as a hash' do
     assert_equal header, wrapper.headers
   end
 
-  it 'returns raw data on JSON parse failure' do
-    bad_msg = FakeMsg.new('not json')
-    bad_wrap = Rubyists::Leopard::MessageWrapper.new(bad_msg)
+  it 'allows codec middleware to replace decoded data' do
+    wrapper.data = { 'foo' => 1 }
 
-    assert_equal 'not json', bad_wrap.data
+    assert_equal({ 'foo' => 1 }, wrapper.data)
   end
 
   it 'responds with a string payload as-is' do
@@ -56,10 +55,8 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
     assert_equal 'ok', msg.responded_payload
   end
 
-  it 'serializes non-string payloads to JSON when responding' do
-    wrapper.respond(foo: 2)
-
-    assert_equal '{"foo":2}', msg.responded_payload
+  it 'raises TypeError when responding with an unencoded non-string payload' do
+    assert_raises(TypeError) { wrapper.respond(foo: 2) }
   end
 
   it 'responds with error' do

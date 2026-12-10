@@ -32,14 +32,19 @@ module Rubyists
 
       private
 
-      # Responds to a successful request with the handler payload.
+      # Responds to a successful request with a wire-encoded String payload, or replies 500 if unencoded.
       #
       # @param wrapper [MessageWrapper] Wrapped request message.
       # @param result [Dry::Monads::Success] Successful handler result.
       #
       # @return [void]
       def respond_with_success(wrapper, result)
-        wrapper.respond(result.value!)
+        payload = result.value!
+        return wrapper.respond(payload) if payload.is_a?(String)
+
+        err = { code: '500', description: "Unencoded non-String response payload (#{payload.class}): register a CodecMiddleware", data: '' }
+        @failure_log_policy.call(err)
+        wrapper.respond_with_error(err)
       end
 
       # Responds to a failed request with the normalized failure payload.
