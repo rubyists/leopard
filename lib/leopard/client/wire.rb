@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require 'dry/monads'
-require 'json'
 require_relative 'response'
 
 module Rubyists
@@ -42,40 +41,15 @@ module Rubyists
           [headers, extra]
         end
 
-        # Serializes non-String payloads to JSON; preserves String/binary payloads (such as Protobuf) as-is.
+        # Coerces an outbound wire payload to a `String`, leaving codec-encoded bytes untouched.
         #
-        # @param payload [Object] Outbound payload.
+        # @param payload [String, nil, #to_s] Outbound payload prepared by codec middleware.
         #
         # @return [String] Wire payload bytes.
         def serialize(payload)
           return '' if payload.nil?
 
-          payload.is_a?(String) ? payload : JSON.generate(payload)
-        end
-
-        # Parses JSON response payloads, returning raw String bytes on non-JSON content types or parse failures.
-        #
-        # @param raw [String, nil] Raw response body.
-        # @param headers [Hash] Optional response headers used to skip JSON parsing for binary content types.
-        #
-        # @return [Object] Parsed JSON value or raw String.
-        def parse_data(raw, headers: {})
-          return '' if raw.nil? || raw.empty?
-          return raw unless json_content_type?(headers)
-
-          JSON.parse(raw)
-        rescue JSON::ParserError
-          raw
-        end
-
-        # Reports whether `headers` indicates JSON or omits `Content-Type`.
-        #
-        # @param headers [Hash] Response headers.
-        #
-        # @return [Boolean]
-        def json_content_type?(headers)
-          ct = headers.find { |k, _| k.to_s.casecmp?('content-type') }&.last.to_s.strip
-          ct.empty? || ct.downcase.include?('json')
+          payload.is_a?(String) ? payload : payload.to_s
         end
 
         # Reports whether response headers indicate a NATS Service API error reply.
@@ -119,7 +93,7 @@ module Rubyists
         def service_error_failure(request, msg, headers)
           code = headers[ERROR_CODE_HEADER] || '500'
           description = headers[ERROR_HEADER] || 'Service error'
-          failure_response(request, code:, description:, data: parse_data(msg.data, headers:), headers:, raw: msg)
+          failure_response(request, code:, description:, data: msg.data.nil? ? '' : msg.data, headers:, raw: msg)
         end
 
         # Wraps an error outcome in `Dry::Monads::Failure(ErrorResponse)`.
@@ -177,6 +151,18 @@ module Rubyists
         def jetstream_api_failure(request, error)
           failure_response(request, code: (error.err_code || error.code || :jetstream_api_error).to_s,
             description: error.description || error.message, raw: error)
+        end
+
+        # Composes a Rack-style middleware tuple array around `terminal` in reverse registration order.
+        #
+        # @param entries [Array<Array>] Middleware registration tuples `[klass, args, kwargs, blk]`.
+        # @param terminal [#call] Core callable wrapped by the middleware stack.
+        #
+        # @return [#call]
+        def compose_stack(entries, terminal)
+          entries.reverse_each.reduce(terminal) do |app, (klass, args, kwargs, blk)|
+            kwargs.empty? ? klass.new(app, *args, &blk) : klass.new(app, *args, **kwargs, &blk)
+          end
         end
       end
     end

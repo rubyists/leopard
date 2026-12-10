@@ -823,3 +823,75 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
     end
   end
 end
+
+class ClientJsonMiddlewareIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  def setup
+    setup_client_context
+    Rubyists::Leopard::JsonMiddleware.reset_deprecation_warnings!
+  end
+
+  def teardown
+    Rubyists::Leopard::JsonMiddleware.reset_deprecation_warnings!
+    teardown_client_context
+  end
+
+  def test_explicit_json_middleware_works_end_to_end_on_service_api_and_jetstream_with_fetch_reply
+    names = build_names
+    reply_bucket = "jrep_#{names[:token]}"
+    @buckets << reply_bucket
+    svc_res, js_res, fetched = run_explicit_json_roundtrips(names, reply_bucket)
+
+    assert_equal [{ 'echo' => 'svc' }, { 'echo' => 'js' }, { 'echo' => 'js' }],
+      [svc_res.value!.data, js_res.value!.data, fetched.value!.data]
+  end
+
+  def test_strict_json_middleware_rejects_malformed_json_with_400_on_service_api
+    names = build_names
+    boot_json_worker(names, strict: true)
+    res = new_client(transport: :service_api).use(Rubyists::Leopard::JsonMiddleware).call(names[:subject], '{bad')
+
+    assert_predicate res, :failure?
+    assert_equal '400', res.failure.code
+  end
+
+  private
+
+  def run_explicit_json_roundtrips(names, reply_bucket)
+    boot_json_worker(names)
+    svc_res = new_client(transport: :service_api).use(Rubyists::Leopard::JsonMiddleware).call(names[:subject], { val: 'svc' })
+    js_names = build_names
+    create_stream(js_names)
+    boot_json_js_worker(js_names, reply_bucket)
+    js_client = new_client(transport: :jetstream).use(Rubyists::Leopard::JsonMiddleware)
+    js_res = js_client.call(js_names[:subject], { val: 'js' }, msg_id: "jm-#{js_names[:token]}", reply: { bucket: reply_bucket })
+    [svc_res, js_res, js_client.fetch_reply(js_names[:subject], "jm-#{js_names[:token]}", bucket: reply_bucket)]
+  end
+
+  def boot_json_worker(names, strict: false)
+    klass = build_json_service_class(names[:service], strict:)
+    klass.endpoint(:echo, subject: names[:subject]) { |msg| Dry::Monads::Success(echo: msg.data['val']) }
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL, service_opts: { name: names[:service], version: '1.0.0' })
+    @workers << worker
+  end
+
+  def boot_json_js_worker(names, reply_bucket)
+    klass = build_json_service_class(names[:service])
+    klass.transport :jetstream
+    klass.endpoint(:echo, subject: names[:subject], durable: names[:durable], reply_bucket:) { |m| Dry::Monads::Success(echo: m.data['val']) }
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL)
+    @workers << worker
+  end
+
+  def build_json_service_class(service_name, strict: false)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.config.logger = SemanticLogger[:ClientIntegration]
+    klass.use(Rubyists::Leopard::JsonMiddleware, strict:)
+    self.class.const_set(service_name, klass)
+    @service_classes << klass
+    klass
+  end
+end

@@ -97,7 +97,7 @@ module Rubyists
           headers = msg.header.to_h
           return Wire.service_error_failure(request, msg, headers) if Wire.service_error?(headers)
 
-          Wire.success_response(request, data: Wire.parse_data(msg.data, headers:), headers:, raw: msg)
+          Wire.success_response(request, data: msg.data.nil? ? '' : msg.data, headers:, raw: msg)
         end
 
         # Retries transient errors up to `@retries` times using the same `Nats-Msg-Id`, or returns `Failure`.

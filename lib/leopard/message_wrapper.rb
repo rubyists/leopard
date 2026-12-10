@@ -1,10 +1,8 @@
 # frozen_string_literal: true
 
-require 'json'
-
 module Rubyists
   module Leopard
-    # Wraps a raw NATS message with parsed payload and convenience response helpers.
+    # Codec-agnostic wrapper around a raw NATS message exposing headers, payload, metadata, and response helpers.
     class MessageWrapper
       # Header name used by NATS JetStream for publisher message deduplication.
       MSG_ID_HEADER = 'Nats-Msg-Id'
@@ -29,34 +27,16 @@ module Rubyists
       # @!attribute [rw] headers
       #
       # @return [Hash] The headers from the NATS message.
-      attr_accessor :headers
+      # @!attribute [rw] data
+      #
+      # @return [Object] Raw payload bytes by default, or decoded value assigned by a codec middleware.
+      attr_accessor :data, :headers
 
       # @param nats_msg [NATS::Message] The NATS message to wrap.
       def initialize(nats_msg)
-        @raw         = nats_msg
-        @headers     = nats_msg.header.to_h
-        @data_parsed = false
-        @data        = nil
-      end
-
-      # Returns the decoded message payload, lazily parsing JSON unless a non-JSON `Content-Type` is set.
-      #
-      # @return [Object] The parsed payload, middleware-assigned value, or raw bytes.
-      def data
-        return @data if @data_parsed
-
-        @data_parsed = true
-        @data = json_content_type? ? parse_data(@raw.data) : @raw.data
-      end
-
-      # Replaces the decoded message payload (used by codec middleware such as Protobuf decoders).
-      #
-      # @param value [Object] Decoded payload object.
-      #
-      # @return [Object]
-      def data=(value)
-        @data_parsed = true
-        @data = value
+        @raw     = nats_msg
+        @headers = nats_msg.header.to_h
+        @data    = nats_msg.data
       end
 
       # Returns the NATS deduplication message ID (`Nats-Msg-Id` header), when present.
@@ -97,12 +77,14 @@ module Rubyists
         raise
       end
 
-      # @param payload [Object] The payload to respond with.
+      # Sends a wire-encoded payload back to the requester (codec middleware owns encoding non-String objects).
+      #
+      # @param payload [String, #to_s] Wire payload to respond with.
       #
       # @return [void]
       def respond(payload)
         raw.header = headers unless headers.empty?
-        raw.respond(serialize(payload))
+        raw.respond(payload.is_a?(String) ? payload : payload.to_s)
       end
 
       # @param err [Object] The error payload to respond with.
@@ -137,35 +119,6 @@ module Rubyists
         return headers[name] if headers.key?(name)
 
         headers.find { |k, _| k.to_s.casecmp?(name) }&.last
-      end
-
-      # Reports whether `headers` indicates JSON (or omits `Content-Type`, defaulting to JSON).
-      #
-      # @return [Boolean]
-      def json_content_type?
-        ct = headers.find { |k, _| k.to_s.casecmp?('content-type') }&.last.to_s.strip
-        ct.empty? || ct.downcase.include?('json')
-      end
-
-      # Parses the raw data from the NATS message.
-      # Assumes the data is in JSON format.
-      # If parsing fails, it returns the raw string.
-      #
-      # @param raw [String] The raw data from the NATS message.
-      #
-      # @return [Object] The parsed data, or the raw string if parsing fails.
-      def parse_data(raw)
-        JSON.parse(raw)
-      rescue JSON::ParserError
-        raw
-      end
-
-      # Serializes the object to a JSON string if it is not already a string.
-      # @param obj [Object] The object to serialize.
-      #
-      # @return [String] The serialized JSON string or the original string.
-      def serialize(obj)
-        obj.is_a?(String) ? obj : JSON.generate(obj)
       end
     end
   end

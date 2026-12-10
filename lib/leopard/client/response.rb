@@ -34,7 +34,16 @@ module Rubyists
         :subject,
         :msg_id,
         keyword_init: true,
-      )
+      ) do
+        # Returns a copy of this error response with selected fields replaced (for codec middleware transforms).
+        #
+        # @param overrides [Hash] Fields to override on the copied error response.
+        #
+        # @return [ErrorResponse] New error response struct with updated fields.
+        def with(**overrides)
+          self.class.new(**to_h, **overrides)
+        end
+      end
     end
   end
 end

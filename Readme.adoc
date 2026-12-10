@@ -17,7 +17,7 @@ minimal DSL for defining endpoints and middleware.
 * Drop-in `Rubyists::Leopard::Client` with subject-derived `:jetstream` / `:service_api` transport, persistent caching, `Nats-Msg-Id` deduplication, and Rack-style client middleware
 * Grouping of endpoints with `#group` (supported across both Service API and JetStream transports)
 * Simple concurrency via `#run` with a configurable number of instances
-* JSON aware message wrapper that gracefully handles parse errors and exposes JetStream `msg_id` / `metadata`
+* Codec-agnostic `MessageWrapper` with built-in `Rubyists::Leopard::JsonMiddleware` (auto-attached with a deprecation warning when no `CodecMiddleware` is registered) and JetStream `msg_id` / `metadata` accessors
 * Middleware support using `#use` across both transports, including built-in `IdempotencyMiddleware` (defaulting to NATS KV)
 * Railway Oriented Design, using {dry-monads} for success and failure handling
 * {dry-configurable} settings container
@@ -236,6 +236,13 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
   helpers (`terminal: true` failures immediately return `400` on Service API and write durable
   replies + `term` on JetStream rather than retrying via `nak`); multiple codecs may coexist on a
   stack by handling only matching frames and passing non-matching frames through
+* `Rubyists::Leopard::JsonMiddleware < Rubyists::Leopard::CodecMiddleware`: built-in JSON codec
+  for both server and client stacks (supports `strict: true` to reject malformed JSON with a
+  terminal `400` failure and `symbolize_names: true`). For backwards compatibility, Leopard
+  temporarily auto-attaches `JsonMiddleware` when no codec middleware is registered (prepended
+  outermost on server stacks, appended innermost on client stacks) and emits a one-time deprecation
+  warning; register `use Rubyists::Leopard::JsonMiddleware` (or another `CodecMiddleware` such as
+  `leopard-protobuf`) explicitly before `1.0.0`
 
 [source,ruby]
 ----
