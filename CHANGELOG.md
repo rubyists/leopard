@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0](https://github.com/rubyists/leopard/compare/v0.3.1...v0.4.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* Core transport layers no longer coerce unencoded non-String payloads via #to_s (or JSON.generate). On Service API servers, unencoded non-String Success payloads reply with a 500 error (and MessageWrapper#respond raises TypeError); on clients, Client::Wire.serialize raises TypeError when no registered CodecMiddleware encoded the payload. Register JsonMiddleware or another CodecMiddleware for non-String payloads.
+
+### Features
+
+* add Leopard::Client with subject-derived transport and middleware ([#67](https://github.com/rubyists/leopard/issues/67)) ([3c7748f](https://github.com/rubyists/leopard/commit/3c7748fd696d0d2e01a903cc5e99a94c4a28ee9c))
+* add Middleware and CodecMiddleware base prototypes (CRY-70) ([e78d7e9](https://github.com/rubyists/leopard/commit/e78d7e9be6946d2dc4734d8a8e00eb4dfb5ccfae))
+* add pluggable IdempotencyMiddleware defaulting to NATS KV ([#66](https://github.com/rubyists/leopard/issues/66)) ([9aef2b2](https://github.com/rubyists/leopard/commit/9aef2b21a89f9f16d55d4be0ece58ef2a50bb450))
+* add pluggable JetStream transport layer defaulting to Service API ([#65](https://github.com/rubyists/leopard/issues/65)) ([72bcdb4](https://github.com/rubyists/leopard/commit/72bcdb4eccf4c55ed5925515163e1a9846963cef))
+* extract built-in JsonMiddleware codec (CRY-71) ([#76](https://github.com/rubyists/leopard/issues/76)) ([a38bd4d](https://github.com/rubyists/leopard/commit/a38bd4d705340c34508c63a420f6b19e6b31d46c))
+
 ## [0.3.1](https://github.com/rubyists/leopard/compare/v0.3.0...v0.3.1) (2026-10-08)
 
 
