@@ -727,9 +727,9 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
     names = build_names
     @buckets << names[:bucket]
     first, second = run_typed_codec_replay_calls(names, executions)
+    expected = [{ 'Content-Type' => 'application/x-protobuf', 'Leopard-Protobuf-Class' => 'example.Timestamp' }, "\x08\x96\x01".b]
 
-    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer ALICE', 't1'], first
-    assert_equal ['example.Timestamp', "\x08\x96\x01".b, 'Bearer BOB', 't2'], second
+    assert_equal [expected, expected], [first, second]
     assert_equal [:ran, true], [Timeout.timeout(WAIT_TIMEOUT) { executions.pop }, executions.empty?]
   end
 
@@ -770,7 +770,7 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
       def initialize(app) = (@app = app)
 
       def call(wrapper)
-        @app.call(wrapper).fmap { |b| wrapper.headers.merge!('X-Custom-Schema' => 'OrderV3', 'Leopard-Tenant' => 'leaked') && b }
+        @app.call(wrapper).fmap { |b| wrapper.reply_headers.merge!('X-Custom-Schema' => 'OrderV3', 'Leopard-Tenant' => 'leaked') && b }
       end
     end
   end
@@ -782,10 +782,10 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
   end
 
   def call_typed_replay(client, names, auth, trace)
-    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'example.Duration',
+    hdrs = { 'Content-Type' => 'application/x-protobuf', 'Leopard-Protobuf-Class' => 'example.Duration',
              'Authorization' => auth, 'traceparent' => trace }
     res = client.call(names[:subject], "\x01".b, headers: hdrs, msg_id: "rep-#{names[:token]}").value!
-    [res.headers['Leopard-Proto-Type'], res.data.b, res.headers['Authorization'], res.headers['traceparent']]
+    [res.headers, res.data.b]
   end
 
   def boot_typed_replay_worker(names, executions)
@@ -813,14 +813,68 @@ class ClientTypedCodecReplayIntegrationTest < Minitest::Test
 
   def typed_schema_codec_middleware
     Class.new(Rubyists::Leopard::CodecMiddleware) do
+      def self.response_headers = %w[Leopard-Protobuf-Class]
+
       def call(wrapper)
         @app.call(wrapper).fmap do |bytes|
           set_content_type(wrapper, 'application/x-protobuf')
-          set_header(wrapper, 'Leopard-Proto-Type', 'example.Timestamp')
+          set_header(wrapper, 'Leopard-Protobuf-Class', 'example.Timestamp')
           bytes
         end
       end
     end
+  end
+end
+
+class ClientReplyHeaderIsolationIntegrationTest < Minitest::Test
+  include ClientIntegrationHelpers
+
+  REQUEST_HEADERS = {
+    'Content-Type' => 'application/x-protobuf', 'Leopard-Protobuf-Class' => 'example.Request',
+    'Authorization' => 'Bearer request-token', 'traceparent' => 'request-trace',
+    'Nats-Service-Error' => 'request header', 'Nats-Service-Error-Code' => '400'
+  }.freeze
+  BODY = "\x08\x96\x01".b.freeze
+
+  def setup = setup_client_context
+  def teardown = teardown_client_context
+
+  def test_service_api_reply_does_not_echo_request_headers_or_report_a_service_error
+    names = build_names
+    boot_raw_reply_worker(names, :service_api)
+
+    result = new_client.call(names[:subject], BODY, headers: REQUEST_HEADERS).value!
+
+    assert_equal [BODY, {}], [result.data, result.headers]
+  end
+
+  def test_jetstream_reply_envelope_does_not_store_request_headers
+    names = build_names
+    create_stream(names)
+    @buckets << names[:bucket]
+    boot_raw_reply_worker(names, :jetstream)
+    result = new_client.call(names[:subject], BODY, headers: REQUEST_HEADERS, msg_id: 'raw-1', reply: { bucket: names[:bucket] })
+    envelope = stored_reply(names, 'raw-1')
+
+    assert_equal [BODY, {}, {}], [result.value!.data, result.value!.headers, envelope['headers']]
+  end
+
+  private
+
+  def boot_raw_reply_worker(names, transport)
+    klass = Class.new { include Rubyists::Leopard::NatsApiServer }
+    klass.transport transport
+    klass.endpoint(:raw, subject: names[:subject], durable: names[:durable]) { |_| Dry::Monads::Success(BODY) }
+    self.class.const_set(names[:service], klass)
+    @service_classes << klass
+    worker = klass.new
+    worker.setup_worker(nats_url: NATS_URL)
+    @workers << worker
+  end
+
+  def stored_reply(names, msg_id)
+    key = Rubyists::Leopard::Client::ReplyCodec.reply_key_for(names[:subject], msg_id)
+    JSON.parse(@jetstream.key_value(names[:bucket]).get(key).value)
   end
 end
 

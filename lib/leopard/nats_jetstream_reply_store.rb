@@ -260,8 +260,8 @@ module Rubyists
       #
       # @return [Hash{String => String}]
       def reply_headers_for(wrapper)
-        Middleware.filter_safe_response_headers(wrapper.respond_to?(:headers) ? wrapper.headers.to_h : nil,
-          extra: @extra_response_headers)
+        headers = wrapper.reply_headers if wrapper.respond_to?(:reply_headers)
+        Middleware.filter_safe_response_headers(headers, extra: @extra_response_headers)
       end
 
       # Returns `'data'` (plus `'data_encoding' => 'base64'` for binary strings) safe for JSON envelopes.

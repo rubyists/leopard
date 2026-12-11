@@ -1,6 +1,7 @@
 = ADR: Middleware Prototype and Codec Contract
 :status: Accepted
 :date: 2026-12-09
+:revdate: 2026-12-11
 :reference: CRY-70
 
 *Status*: {status} +
@@ -34,7 +35,11 @@ Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middl
 
 === 3. Shared Header and Payload Helpers
 
-* `Middleware` provides case-insensitive header lookup (`header(env, name)`), mutation (`set_header(env, name, value)`), and deletion (`delete_header(env, name)`) operating uniformly on `env.headers`
+* Server wrappers expose request headers in `wrapper.headers`. The `wrapper.reply_headers` hash starts empty
+* On server wrappers, `header(env, name)` and `delete_header(env, name)` use the request headers, while `set_header(env, name, value)` writes `wrapper.reply_headers`; to change request headers for inner middleware, write `wrapper.headers[...]` directly, and `delete_header(env, name)` on a server wrapper only affects the request (not `wrapper.reply_headers`)
+* The header helpers operate case-insensitively on `env.headers` for client requests and responses. Each helper also accepts a hash directly
+* `JsonMiddleware` reads the request content type to decode the request. It reads the reply content type to encode the reply
+* If an endpoint needs to echo a request header, copy that header to `wrapper.reply_headers` explicitly
 * `set_header` preserves canonical wire spelling (`Middleware::CANONICAL_HEADERS`) for case-sensitive NATS and Leopard transport headers (`Nats-Msg-Id`, `Nats-Expected-*`, `Nats-Rollup`, `Nats-TTL`, `Nats-Service-Error*`, `Leopard-Reply-*`, `Leopard-Notify-Subject`) so case-variant rewrites never break JetStream deduplication or transport routing
 * Server middlewares read inbound payload bytes from `wrapper.data` (initialized from `wrapper.raw.data`, so outer transforms such as decompression are preserved), assign decoded objects via `wrapper.data = value`, and return wire-encoded `String` values inside `Success(...)`
 * Client middlewares write encoded wire bytes onto `request.payload`, return decoded objects via `Success(response.with(data: decoded))`, and optionally override `CodecMiddleware#decode_response(result)` so `Client#fetch_reply` decodes stored durable replies without invoking outbound `#call` encoding
@@ -44,7 +49,7 @@ Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middl
 === 4. Codec Role (`CodecMiddleware`)
 
 * `Rubyists::Leopard::CodecMiddleware < Rubyists::Leopard::Middleware` overrides `self.codec?` to return `true` (duck-typed classes may also opt in by defining `self.codec?` returning `true`); `Middleware.codec_registered?(stack)` scans server (`NatsApiServer.middleware`) or client (`Client#middleware`) stacks for any codec entry
-* A codec middleware owns wire decoding on inbound payloads, wire encoding on outbound `Success` payloads, and `Content-Type` / schema header management (e.g. `Leopard-Proto-Type`)
+* A codec middleware decodes inbound payloads and encodes outbound `Success` payloads. It sets reply headers such as `Content-Type` and `Leopard-Protobuf-Class`
 * Multiple `CodecMiddleware` entries are allowed on the same stack (supporting mixed-codec services such as Protobuf domain endpoints alongside JSON health endpoints, or gradual JSON-to-Protobuf migrations): each codec handles only payloads matching its `Content-Type` or configured subject schema and passes non-matching frames through untouched unless configured `strict: true`
 * Permanent malformed-frame rejections use `CodecMiddleware#reject(description, code: '400', data: nil)` (producing `Failure(code: '400', description: '...', terminal: true)`):
 ** On Service API, `NatsRequestReplyCallbacks` normalizes Hash failures into `{ code:, description:, data: }` (defaulting missing `:code` to `'500'`, falling back to `:error` for `:description`, accepting string keys, and JSON-encoding non-`String` `:data`) so `Nats-Service-Error-Code` and `Nats-Service-Error` are populated accurately
@@ -65,9 +70,10 @@ Introduce an opt-in middleware prototype hierarchy — `Rubyists::Leopard::Middl
 Because wire bytes enter from the outside on the server and from the inside (`Client::Dispatcher`) on the client, codec placement is mirrored between the two stacks:
 
 * *Server stack — default `Nats-Msg-Id` / header-keyed idempotency (recommended for typed codecs)* (outside -> inside): transport/envelope middlewares (request ID, tracing, metrics) -> `IdempotencyMiddleware` -> `CodecMiddleware` -> endpoint handler
-** `IdempotencyMiddleware` and `NatsJetstreamReplyStore` persist only an exact allowlist of safe response/codec headers (`Middleware::SAFE_RESPONSE_HEADERS`: `Content-Type`, `Content-Encoding`, `Leopard-Proto-Type`) plus any extra exact header names declared by registered codecs/middlewares via `def self.response_headers` (for example `def self.response_headers = %w[X-Msgpack-Schema]`); open-ended namespaces (including non-allowlisted `Leopard-*` headers such as `Leopard-Tenant` or `Leopard-Request-Id`), caller credentials/tracing (`Authorization`, `Set-Cookie`, `traceparent`, `X-*`), and internal transport headers (`Nats-*`, `Leopard-Reply-*`, `Leopard-Notify-*`) are never written to KV
-** On idempotency replay, only allowlisted (and codec-declared) headers are replaced on the wrapper while leaving the retry's own request and transport headers intact
-** *Transport header difference*: Service API replies (`MessageWrapper#respond`) send headers present on `wrapper.headers` directly to the waiting caller over core NATS, whereas JetStream durable KV replies (`NatsJetstreamReplyStore`) persist only the exact allowlist plus headers opted in via `def self.response_headers` so caller secrets and arbitrary headers are never written to shared NATS KV buckets
+** `IdempotencyMiddleware` and `NatsJetstreamReplyStore` store `Content-Type` and `Content-Encoding` from `wrapper.reply_headers`. Registered middleware can add exact names through `.response_headers`
+** The Protobuf codec adds `Leopard-Protobuf-Class` through `.response_headers`. Internal transport headers remain outside the allowlist
+** On replay, idempotency restores cached headers to `wrapper.reply_headers`. The wrapper keeps the retry's request headers in `wrapper.headers`
+** Service API sends the headers from `wrapper.reply_headers`. JetStream stores the allowlisted subset in the durable reply envelope
 * *Server stack — payload-keyed idempotency* (`key: ->(msg) { msg.data.order_id }`) (outside -> inside): transport/envelope middlewares -> `CodecMiddleware` -> `IdempotencyMiddleware` -> endpoint handler
 ** *Default store round-trip constraint*: `Idempotency::Stores::NatsKv` serializes cached handler results as JSON (with Base64 preservation for binary `ASCII-8BIT` `String`s), so only JSON-native values (`Hash`, `Array`, `String`, `Integer`, `Float`, `true`, `false`, `nil`) and binary `ASCII-8BIT` `String`s round-trip faithfully; typed Ruby or Protobuf objects (such as `Google::Protobuf` messages, `Struct`, or `Time`) serialize via `.to_s` to plain `String`s and will fail codec re-encoding on replay
 ** When placing `IdempotencyMiddleware` *inside* a typed `CodecMiddleware`, either return JSON-native/wire-encoded results (or let the codec pass through already-encoded wire bytes / rebuild from JSON hashes on replay) or configure a custom typed `store:`

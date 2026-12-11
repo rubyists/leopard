@@ -25,10 +25,9 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
   end
 
   def test_writes_success_envelope_with_allowlisted_headers_and_publishes_notification
-    @store.write_success(build_wrapper(mixed_reply_headers), { charged: 50 })
+    @store.write_success(build_wrapper(mixed_request_headers, { 'Content-Type' => 'application/json' }), { charged: 50 })
     bucket, key, payload = @puts.first
-    expected_headers = { 'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip',
-                         'Leopard-Proto-Type' => 'example.Timestamp' }
+    expected_headers = { 'Content-Type' => 'application/json' }
 
     assert_equal %w[custom_replies billing.charge.msg-1], [bucket, key]
     assert_equal({ 'status' => 'ok', 'data' => { 'charged' => 50 }, 'headers' => expected_headers }, JSON.parse(payload))
@@ -70,7 +69,8 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
   def test_round_trips_binary_ascii_8bit_payloads_via_base64_envelope
     require Rubyists::Leopard.libroot / 'leopard/client/reply_codec'
     binary = "\x08\x96\x01\xFF\x00".b
-    @store.write_success(build_wrapper('Leopard-Reply-Key' => 'orders.bin.m1', 'Content-Type' => 'application/x-protobuf'), binary)
+    wrapper = build_wrapper({ 'Leopard-Reply-Key' => 'orders.bin.m1' }, { 'Content-Type' => 'application/x-protobuf' })
+    @store.write_success(wrapper, binary)
     res = Rubyists::Leopard::Client::ReplyCodec.decode_payload(@puts.first[2], subject: 'orders.bin', msg_id: 'm1', raw: nil).value!
 
     assert_equal [binary, Encoding::ASCII_8BIT, 'application/x-protobuf'],
@@ -79,10 +79,10 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
 
   def test_strips_lowercase_internal_and_non_allowlisted_headers_from_durable_reply_envelope
     store = Rubyists::Leopard::NatsJetstreamReplyStore.new(
-      jetstream: @jetstream, logger: @logger, extra_response_headers: %w[X-Msgpack-Schema],
+      jetstream: @jetstream, logger: @logger, extra_response_headers: %w[Leopard-Protobuf-Class],
     )
-    store.write_success(build_wrapper(lowercase_and_custom_headers), { ok: true })
-    expected = { 'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event', 'X-Msgpack-Schema' => 'EventV1' }
+    store.write_success(build_wrapper({ 'leopard-reply-key' => 'billing.charge.msg-2' }, lowercase_and_custom_headers), { ok: true })
+    expected = { 'content-type' => 'application/x-protobuf', 'leopard-protobuf-class' => 'example.Event' }
 
     assert_equal expected, JSON.parse(@puts.first[2])['headers']
   end
@@ -94,20 +94,24 @@ class NatsJetstreamReplyStoreTest < Minitest::Test
       'leopard-reply-key' => 'billing.charge.msg-2', 'leopard-reply-bucket' => 'custom_replies',
       'leopard-notify-subject' => '_INBOX.leopard.c2.t2', 'nats-msg-id' => 'm2',
       'authorization' => 'Bearer SECRET', 'set-cookie' => 's=1', 'Leopard-Tenant' => 'acme',
-      'content-type' => 'application/json', 'leopard-proto-type' => 'example.Event', 'X-Msgpack-Schema' => 'EventV1'
+      'content-type' => 'application/x-protobuf', 'leopard-proto-type' => 'example.Obsolete', 'leopard-protobuf-class' => 'example.Event'
     }
   end
 
-  def mixed_reply_headers
+  def mixed_request_headers
     {
       'Leopard-Reply-Key' => 'billing.charge.msg-1', 'Leopard-Reply-Bucket' => 'custom_replies',
       'Leopard-Notify-Subject' => '_INBOX.leopard.c1.t1', 'Nats-Msg-Id' => 'm1',
       'Authorization' => 'Bearer ALICE', 'traceparent' => 't1', 'X-Trace' => 'abc',
-      'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip', 'Leopard-Proto-Type' => 'example.Timestamp'
+      'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip', 'Leopard-Protobuf-Class' => 'example.Timestamp'
     }
   end
 
-  def build_wrapper(headers) = Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', headers))
+  def build_wrapper(headers, reply_headers = {})
+    Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', headers)).tap do |wrapper|
+      wrapper.reply_headers.merge!(reply_headers)
+    end
+  end
 
   def build_fake_jetstream
     puts_ref = @puts

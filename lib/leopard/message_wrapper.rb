@@ -26,17 +26,23 @@ module Rubyists
       #
       # @!attribute [rw] headers
       #
-      # @return [Hash] The headers from the NATS message.
+      # @return [Hash] The headers from the incoming NATS message.
       # @!attribute [rw] data
       #
       # @return [Object] Raw payload bytes by default, or decoded value assigned by a codec middleware.
       attr_accessor :data, :headers
 
+      # @!attribute [r] reply_headers
+      #
+      # @return [Hash] The headers to send on the reply.
+      attr_reader :reply_headers
+
       # @param nats_msg [NATS::Message] The NATS message to wrap.
       def initialize(nats_msg)
-        @raw     = nats_msg
+        @raw = nats_msg
         @headers = nats_msg.header.to_h
-        @data    = nats_msg.data
+        @reply_headers = {}
+        @data = nats_msg.data
       end
 
       # Returns the NATS deduplication message ID (`Nats-Msg-Id` header), when present.
@@ -86,8 +92,9 @@ module Rubyists
       def respond(payload)
         raise TypeError, "Unencoded non-String payload (#{payload.class}): register a CodecMiddleware" unless payload.is_a?(String)
 
-        raw.header = headers unless headers.empty?
-        raw.respond(payload)
+        response = raw.dup
+        response.header = reply_headers.empty? ? nil : reply_headers
+        response.respond(payload)
       end
 
       # @param err [Object] The error payload to respond with.

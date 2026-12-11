@@ -40,9 +40,9 @@ module Rubyists
       # @return [String, nil] Header value, or `nil` when absent.
       def content_type(env) = header(env, CONTENT_TYPE_HEADER)
 
-      # Sets the canonical `Content-Type` header on `env`, replacing any case-variant key.
+      # Sets the canonical `Content-Type` on a server reply or client envelope.
       #
-      # @param env [Object] Object responding to `#headers`, or a `Hash`.
+      # @param env [Object] Object responding to `#reply_headers` or `#headers`, or a `Hash`.
       # @param value [String] Media type value (e.g. `'application/json'`, `'application/x-protobuf'`).
       #
       # @return [String, nil]

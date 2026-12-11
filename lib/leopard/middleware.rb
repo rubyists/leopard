@@ -36,7 +36,7 @@ module Rubyists
       INTERNAL_HEADER_PREFIXES = %w[nats- leopard-reply- leopard-notify-].freeze
 
       # Lowercase exact names of payload-decoding response headers safe to persist in NATS KV stores.
-      SAFE_RESPONSE_HEADERS = %w[content-type content-encoding leopard-proto-type].freeze
+      SAFE_RESPONSE_HEADERS = %w[content-type content-encoding].freeze
 
       # @!attribute [r] app
       #
@@ -112,7 +112,7 @@ module Rubyists
 
       # Reports case-insensitively whether `name` is an allowlisted response/codec header safe to persist in NATS KV.
       #
-      # Permits `SAFE_RESPONSE_HEADERS` (`Content-Type`, `Content-Encoding`, `Leopard-Proto-Type`) plus
+      # Permits `SAFE_RESPONSE_HEADERS` (`Content-Type`, `Content-Encoding`) plus
       # any exact names passed via `extra:` (from codec `.response_headers`), rejecting internal transport headers.
       #
       # @param name [String, Symbol] Header name to inspect.
@@ -180,16 +180,16 @@ module Rubyists
         pair&.last
       end
 
-      # Sets a header on `env.headers` (or a `Hash`), replacing any existing case-variant key while
-      # preserving canonical casing for NATS and Leopard transport headers (`CANONICAL_HEADERS`).
+      # Sets a header on a server wrapper's reply, a client envelope, or a `Hash`.
+      # Replaces case variants and preserves canonical casing for known transport headers.
       #
-      # @param env [Object] Object responding to `#headers`, or a `Hash`.
+      # @param env [Object] Object responding to `#reply_headers` or `#headers`, or a `Hash`.
       # @param name [String, Symbol] Header name to write.
       # @param value [Object] Header value to store.
       #
       # @return [Object, nil] Written value, or `nil` if `env` has no mutable headers hash.
       def set_header(env, name, value)
-        hdrs = headers_for(env)
+        hdrs = env.respond_to?(:reply_headers) ? env.reply_headers : headers_for(env)
         return nil unless hdrs
 
         delete_header(hdrs, name)

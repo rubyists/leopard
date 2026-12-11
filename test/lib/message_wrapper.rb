@@ -4,16 +4,17 @@ require 'helper'
 require 'leopard/message_wrapper'
 
 class FakeMsg
-  attr_reader :data, :responded_payload, :error_args, :error_block_called_with
+  attr_reader :data, :responses, :error_args, :error_block_called_with
   attr_accessor :header
 
   def initialize(data, header = {})
     @data = data
     @header = header
+    @responses = []
   end
 
   def respond(payload)
-    @responded_payload = payload
+    @responses << [payload, header]
   end
 
   def respond_with_error(err)
@@ -52,7 +53,16 @@ describe Rubyists::Leopard::MessageWrapper do # rubocop:disable Metrics/BlockLen
   it 'responds with a string payload as-is' do
     wrapper.respond('ok')
 
-    assert_equal 'ok', msg.responded_payload
+    assert_equal [['ok', nil]], msg.responses
+    assert_equal header, msg.header
+  end
+
+  it 'sends only explicit reply headers' do
+    wrapper.reply_headers['Content-Type'] = 'text/plain'
+    wrapper.respond('ok')
+
+    assert_equal [['ok', { 'Content-Type' => 'text/plain' }]], msg.responses
+    assert_equal header, wrapper.headers
   end
 
   it 'raises TypeError when responding with an unencoded non-string payload' do
