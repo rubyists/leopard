@@ -1,0 +1,10 @@
+flowchart LR
+  subgraph core["Core NATS request and reply"]
+    C1[Caller] -- request --> W1[Worker]
+    W1 -- reply --> C1
+  end
+  subgraph js["JetStream publish"]
+    C2[Caller] -- request --> S2[(Stream)]
+    S2 -- "stored (PubAck)" --> C2
+    S2 --> W2[Worker]
+  end

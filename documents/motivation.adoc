@@ -31,19 +31,15 @@ Payments and provisioning are examples.
 
 NATS gives two choices, and neither one is enough by itself.
 
-[mermaid]
-----
-flowchart LR
-  subgraph core["Core NATS request and reply"]
-    C1[Caller] -- request --> W1[Worker]
-    W1 -- reply --> C1
-  end
-  subgraph js["JetStream publish"]
-    C2[Caller] -- request --> S2[(Stream)]
-    S2 -- "stored (PubAck)" --> C2
-    S2 --> W2[Worker]
-  end
-----
+ifdef::env-github[]
+image::diagrams/motivation-problem.svg[Core NATS request and reply compared with a JetStream publish]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-problem,svg]
+....
+include::diagrams/motivation-problem.mmd[]
+....
+endif::[]
 
 * With core NATS, the caller gets the result.
   If no worker is available, or the caller disconnects, the request or the reply is lost.
@@ -55,22 +51,15 @@ flowchart LR
 Leopard keeps both halves.
 The request goes to a stream, and the reply goes to a key in a key-value (KV) bucket.
 
-[mermaid]
-----
-sequenceDiagram
-  participant C as Caller
-  participant S as Stream
-  participant W as Worker
-  participant KV as KV bucket
-  C->>S: Publish request with a message ID
-  S-->>C: Stored
-  S->>W: Deliver request
-  W->>W: Run handler once
-  W->>KV: Write reply to the key for this request
-  W-->>C: Notify that the reply is ready
-  W->>S: Acknowledge request
-  C->>KV: Read reply
-----
+ifdef::env-github[]
+image::diagrams/motivation-design-sequence.svg[Sequence of a durable Leopard request and reply]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-design-sequence,svg]
+....
+include::diagrams/motivation-design-sequence.mmd[]
+....
+endif::[]
 
 * The message ID stops duplicate requests.
   A redelivered request does not run the handler again.
@@ -85,17 +74,15 @@ The decisions are in {adr-durable-replies} and {adr-deterministic-keys}.
 
 The request, the reply, and the notification all use one NATS cluster and one connection.
 
-[mermaid]
-----
-flowchart LR
-  Client --> NATS
-  subgraph NATS["One NATS cluster"]
-    Stream[(Stream)]
-    KV[(KV bucket)]
-    Notify{{Notify subject}}
-  end
-  NATS --> Worker
-----
+ifdef::env-github[]
+image::diagrams/motivation-one-system.svg[Stream, KV bucket, and notify subject in one NATS cluster]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-one-system,svg]
+....
+include::diagrams/motivation-one-system.mmd[]
+....
+endif::[]
 
 === Codecs
 
@@ -103,14 +90,15 @@ Leopard does not care how the payload is encoded.
 A codec middleware decodes the request and encodes the reply.
 JSON, Protobuf, and Avro use the same position in the stack.
 
-[mermaid]
-----
-flowchart LR
-  In[Request bytes] --> Codec[Codec: JSON, Protobuf, or Avro]
-  Codec --> Handler
-  Handler --> Codec2[Codec]
-  Codec2 --> Out[Reply bytes and headers]
-----
+ifdef::env-github[]
+image::diagrams/motivation-codecs.svg[Codec middleware position around the handler]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-codecs,svg]
+....
+include::diagrams/motivation-codecs.mmd[]
+....
+endif::[]
 
 The codec sets the reply headers that the caller needs to decode the reply.
 The middleware contract is in {adr-middleware}.
@@ -119,25 +107,15 @@ The middleware contract is in {adr-middleware}.
 
 Other systems solve the same problem with more parts.
 
-[mermaid]
-----
-flowchart TB
-  subgraph L["Leopard"]
-    L1[(NATS)]
-  end
-  subgraph K["Kafka and Redis"]
-    K1[(Kafka)] --- K2[(Redis)]
-  end
-  subgraph Ce["Celery and similar job queues"]
-    Ce1[(Broker)] --- Ce2[(Result store)]
-  end
-  subgraph P["Pulsar"]
-    P1[(Brokers)] --- P2[(BookKeeper)] --- P3[(Metadata store)]
-  end
-  subgraph T["Temporal"]
-    T1[(Workflow service)] --- T2[(Database)]
-  end
-----
+ifdef::env-github[]
+image::diagrams/motivation-options.svg[Systems that each option needs]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-options,svg]
+....
+include::diagrams/motivation-options.mmd[]
+....
+endif::[]
 
 [cols="2,2,3",options="header"]
 |===

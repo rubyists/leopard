@@ -1,0 +1,16 @@
+flowchart TB
+  subgraph L["Leopard"]
+    L1[(NATS)]
+  end
+  subgraph K["Kafka and Redis"]
+    K1[(Kafka)] --- K2[(Redis)]
+  end
+  subgraph Ce["Celery and similar job queues"]
+    Ce1[(Broker)] --- Ce2[(Result store)]
+  end
+  subgraph P["Pulsar"]
+    P1[(Brokers)] --- P2[(BookKeeper)] --- P3[(Metadata store)]
+  end
+  subgraph T["Temporal"]
+    T1[(Workflow service)] --- T2[(Database)]
+  end

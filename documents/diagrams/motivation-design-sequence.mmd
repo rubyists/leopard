@@ -1,0 +1,13 @@
+sequenceDiagram
+  participant C as Caller
+  participant S as Stream
+  participant W as Worker
+  participant KV as KV bucket
+  C->>S: Publish request with a message ID
+  S-->>C: Stored
+  S->>W: Deliver request
+  W->>W: Run handler once
+  W->>KV: Write reply to the key for this request
+  W-->>C: Notify that the reply is ready
+  W->>S: Acknowledge request
+  C->>KV: Read reply
