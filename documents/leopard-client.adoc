@@ -99,6 +99,12 @@ Every call returns a `Dry::Monads::Result`:
   short-circuits pre-publish from KV for explicit `msg_id:` calls, polls KV on
   in-flight `PubAck.duplicate == true` retries, and supports stateless cross-pod
   recovery via `client.fetch_reply(subject, msg_id)`
+* Durable reply request headers, set by the client:
+  ** `Leopard-Reply-Key`: the KV key for the reply
+  ** `Leopard-Reply-Bucket`: the KV bucket, when it is not the default
+  ** `Leopard-Reply-TTL`: the bucket TTL in seconds. The server uses it only when it creates a missing bucket.
+     It has priority over the endpoint `reply_ttl`, and the default is 300.
+  ** `Leopard-Notify-Subject`: the core NATS subject that receives the reply notification
 
 === 4. Client Middleware Stack (`use`)
 
@@ -109,26 +115,36 @@ way back:
 
 [source,ruby]
 ----
-class ProtobufClientMiddleware
-  def initialize(app, decoder:)
-    @app = app
-    @decoder = decoder
-  end
+class ProtobufClientMiddleware < Rubyists::Leopard::CodecMiddleware
+  MEDIA_TYPE = 'application/x-protobuf'
 
   def call(request)
     if request.payload.respond_to?(:to_proto)
       request.payload = request.payload.to_proto
-      request.headers['Content-Type'] = 'application/x-protobuf'
+      set_content_type(request, MEDIA_TYPE)
     end
 
-    result = @app.call(request)
-    return result unless result.success? && result.value!.headers['Content-Type'] == 'application/x-protobuf'
+    decode_response(@app.call(request))
+  end
 
-    response = result.value!
-    Dry::Monads::Success(response.with(data: @decoder.call(response.raw.data)))
+  # Also called by `Client#fetch_reply` for stored durable replies.
+  def decode_response(result)
+    result.fmap do |response|
+      next response unless content_type(response).to_s.include?('protobuf')
+
+      response.with(data: options.fetch(:decoder).call(response.data))
+    end
   end
 end
 ----
+
+Notes on this example:
+
+* Subclass `CodecMiddleware`. If no codec is registered, the client adds `JsonMiddleware` and logs a deprecation warning.
+* Decode `response.data`, not `response.raw.data`.
+  On a durable reply, `raw` is the KV entry or the notification, not the reply bytes.
+* `content_type` finds the header without regard to case.
+* For Protobuf, use the `leopard-protobuf` gem. This example shows the contract only.
 
 `Client::Request` attributes exposed to middleware:
 
