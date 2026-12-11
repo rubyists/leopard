@@ -1,0 +1,208 @@
+---
+name: Render Diagrams
+
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    branches:
+      - main
+    types:
+      - closed
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: render-diagrams-main
+  cancel-in-progress: false
+
+jobs:
+  detect_mermaid_source_changes:
+    name: Detect Mermaid Source Changes
+    runs-on: ubuntu-latest
+    outputs:
+      should_render: ${{ steps.render-decision.outputs.should_render }}
+    steps:
+      - name: Detect Mermaid source changes
+        id: changed-diagrams
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: tj-actions/changed-files@24d32ffd492484c1d75e0c0b894501ddb9d30d62
+        with:
+          files: |
+            documents/diagrams/**/*.mmd
+          use_rest_api: true
+
+      - name: Decide whether to render
+        id: render-decision
+        env:
+          ANY_CHANGED: ${{ steps.changed-diagrams.outputs.any_changed }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "should_render=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$ANY_CHANGED" = "true" ]; then
+            echo "should_render=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_render=false" >> "$GITHUB_OUTPUT"
+            echo "Mermaid sources did not change; skipping render."
+          fi
+
+  render_diagrams:
+    needs:
+      - detect_mermaid_source_changes
+    if: ${{ needs.detect_mermaid_source_changes.outputs.should_render == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true) }}
+    name: Render Diagrams
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Cache npm
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-mermaid-cli-11.16.0
+
+      - name: Setup Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@2e1d749697dd1612b833dba4a722266286fbefcd
+        with:
+          chrome-version: stable
+          install-dependencies: true
+
+      - name: Install Mermaid CLI
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+        run: npm install --global @mermaid-js/mermaid-cli@11.16.0
+
+      - name: Render diagrams and open a PR
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          git reset --hard origin/main
+
+          prefix="chore/render-diagrams-"
+          open_render_pr="$(
+            gh pr list \
+              --base main \
+              --state open \
+              --json number,headRefName \
+              --jq ".[] | select(.headRefName | startswith(\"${prefix}\")) | \"\(.number) \(.headRefName)\"" \
+              | head -n 1
+          )"
+          open_render_pr_number=""
+          open_render_branch=""
+          if [ -n "$open_render_pr" ]; then
+            open_render_pr_number="${open_render_pr%% *}"
+            open_render_branch="${open_render_pr#* }"
+            echo "Updating existing render PR #${open_render_pr_number} (${open_render_branch})."
+          fi
+
+          if [ -n "$open_render_branch" ]; then
+            title="chore: render diagrams"
+          elif [ -n "$PR_NUMBER" ]; then
+            title="chore: render diagrams from PR #${PR_NUMBER}"
+          else
+            title="chore: render diagrams"
+          fi
+
+          if [ -n "$open_render_branch" ]; then
+            branch="$open_render_branch"
+            git fetch origin "$open_render_branch:refs/remotes/origin/$open_render_branch"
+            git switch -C "$branch" "origin/$open_render_branch"
+            git reset --hard origin/main
+          elif [ -n "$PR_NUMBER" ]; then
+            branch="${prefix}pr-${PR_NUMBER}-${RUN_ID}-${RUN_ATTEMPT}"
+            git switch -C "$branch" origin/main
+          else
+            branch="${prefix}manual-${RUN_ID}-${RUN_ATTEMPT}"
+            git switch -C "$branch" origin/main
+          fi
+
+          cat > /tmp/mermaid-puppeteer.json <<JSON
+          {
+            "executablePath": "${CHROME_PATH}",
+            "args": [
+              "--no-sandbox",
+              "--disable-setuid-sandbox",
+              "--disable-dev-shm-usage"
+            ]
+          }
+          JSON
+
+          sources=(documents/diagrams/**/*.mmd)
+          if [ "${#sources[@]}" -eq 0 ]; then
+            echo "No Mermaid sources found."
+            exit 0
+          fi
+
+          for src in "${sources[@]}"; do
+            mmdc -p /tmp/mermaid-puppeteer.json -i "$src" -o "${src%.mmd}.svg"
+          done
+
+          git add documents/diagrams
+
+          if git diff --cached --quiet; then
+            echo "Rendered diagrams are already up to date."
+            if [ -n "$open_render_pr_number" ]; then
+              git push --force-with-lease origin "HEAD:$branch"
+              gh pr close "$open_render_pr_number" \
+                --comment "Rendered diagrams are already up to date on main."
+            fi
+            exit 0
+          fi
+
+          git commit -m "$title"
+          if [ -n "$open_render_pr_number" ]; then
+            git push --force-with-lease origin "$branch"
+          else
+            git push origin "$branch"
+          fi
+
+          {
+            if [ -n "$PR_NUMBER" ]; then
+              echo "Renders the Mermaid diagrams to SVG after PR #${PR_NUMBER} changed a source file."
+            else
+              echo "Renders the Mermaid diagrams to SVG from the current sources."
+            fi
+            if [ -n "$open_render_pr_number" ]; then
+              echo
+              echo "This updates the existing render PR #${open_render_pr_number} from current main."
+            fi
+            echo
+            echo "Sources:"
+            printf -- '- %s\n' "${sources[@]}"
+            echo
+            echo "GitHub does not run workflows on PRs that GITHUB_TOKEN opens."
+            echo "To start the required checks, close and reopen this PR."
+          } > /tmp/render-diagrams-pr-body.md
+
+          if [ -n "$open_render_pr_number" ]; then
+            gh pr edit "$open_render_pr_number" \
+              --title "$title" \
+              --body-file /tmp/render-diagrams-pr-body.md
+          else
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "$title" \
+              --body-file /tmp/render-diagrams-pr-body.md
+          fi
