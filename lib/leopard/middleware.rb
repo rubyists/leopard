@@ -12,6 +12,9 @@ module Rubyists
     #
     # Plain duck-typed middleware classes implementing `initialize(app, ...)` and `#call(env)`
     # remain fully supported without inheriting from this class.
+    #
+    # Every middleware `#call(env)` must return a `Dry::Monads::Result` (`Success` or `Failure`).
+    # In most cases, return the result of `@app.call(env)`, or change its value with `fmap`.
     class Middleware
       include Dry::Monads[:result]
 

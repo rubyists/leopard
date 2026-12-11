@@ -257,14 +257,25 @@ If an endpoint needs to echo a request header, copy that header to `wrapper.repl
 JetStream replies and idempotency records store only allowlisted reply headers.
 Codecs can declare additional names with `.response_headers`. The Protobuf codec declares `Leopard-Protobuf-Class`.
 
+Every middleware must return a `Dry::Monads::Result` (`Success` or `Failure`).
+In most cases, return the result of `@app.call(env)`, or change its value with `fmap`.
+
+A server codec decodes `env.data`, not `env.raw.data`, so that it sees the output of outer middleware.
+It must set the reply `Content-Type`, because the reply does not copy the request headers:
+
 [source,ruby]
 ----
 class MyCodecMiddleware < Rubyists::Leopard::CodecMiddleware
-  def call(env)
-    return @app.call(env) unless content_type(env)&.include?('application/x-my-codec')
+  MEDIA_TYPE = 'application/x-my-codec'
 
-    env.data = decode(env.raw.data)
-    @app.call(env).fmap { |out| encode(out) }
+  def call(env)
+    return @app.call(env) unless content_type(env)&.include?(MEDIA_TYPE)
+
+    env.data = decode(env.data)
+    @app.call(env).fmap do |out|
+      set_content_type(env, MEDIA_TYPE)
+      encode(out)
+    end
   end
 end
 ----
