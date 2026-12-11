@@ -1,0 +1,5 @@
+flowchart LR
+  In[Request bytes] --> Codec[Codec: JSON, Protobuf, or Avro]
+  Codec --> Handler
+  Handler --> Codec2[Codec]
+  Codec2 --> Out[Reply bytes and headers]

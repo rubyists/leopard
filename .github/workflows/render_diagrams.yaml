@@ -1,0 +1,104 @@
+---
+name: Render Diagrams
+
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+    paths:
+      - documents/diagrams/**/*.mmd
+      - .github/workflows/render_diagrams.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-diagrams-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render_diagrams:
+    name: Render Diagrams
+    runs-on: ubuntu-latest
+    env:
+      # Fork PRs cannot receive pushes. For them, fail when the committed SVGs are stale.
+      CAN_PUSH: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          # A PAT, so that the render commit triggers the required checks (GITHUB_TOKEN pushes do not).
+          token: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.RELEASE_PLEASE_TOKEN || github.token }}
+
+      - name: Cache npm
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-mermaid-cli-11.16.0
+
+      - name: Setup Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@2e1d749697dd1612b833dba4a722266286fbefcd
+        with:
+          chrome-version: stable
+          install-dependencies: true
+
+      - name: Install Mermaid CLI
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+        run: npm install --global @mermaid-js/mermaid-cli@11.16.0
+
+      - name: Render diagrams
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+
+          cat > /tmp/mermaid-puppeteer.json <<JSON
+          {
+            "executablePath": "${CHROME_PATH}",
+            "args": [
+              "--no-sandbox",
+              "--disable-setuid-sandbox",
+              "--disable-dev-shm-usage"
+            ]
+          }
+          JSON
+
+          for src in documents/diagrams/**/*.mmd; do
+            mmdc -p /tmp/mermaid-puppeteer.json -i "$src" -o "${src%.mmd}.svg"
+          done
+
+      - name: Commit rendered SVGs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git add documents/diagrams
+          if git diff --cached --quiet; then
+            echo "Rendered diagrams are up to date."
+            exit 0
+          fi
+
+          if [ "$CAN_PUSH" != "true" ]; then
+            echo "::error::Rendered SVGs are stale. Render documents/diagrams/*.mmd with mermaid-cli 11.16.0 and commit the SVGs."
+            git diff --cached --stat
+            exit 1
+          fi
+
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          if [ "$branch" = "main" ]; then
+            echo "::error::Rendered SVGs are stale on main. Run this workflow on a branch and open a PR."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: render diagrams"
+          git push origin "HEAD:${branch}"

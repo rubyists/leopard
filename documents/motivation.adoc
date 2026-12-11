@@ -1,0 +1,222 @@
+= Motivation: Durable Request and Reply on NATS
+:date: 2026-12-11
+:adr-durable-replies: link:decisions/accepted/reply-in-a-key-for-durability.adoc[Durable JetStream Replies via NATS KeyValue]
+:adr-deterministic-keys: link:decisions/accepted/deterministic-reply-key-and-core-nats-notify.adoc[Deterministic Reply Keys and Core-NATS Notifications]
+:adr-middleware: link:decisions/accepted/middleware-and-codec-contract.adoc[Middleware Prototype and Codec Contract]
+:nats-reqreply: https://docs.nats.io/nats-concepts/core-nats/reqreply[NATS request and reply]
+:nats-kv: https://docs.nats.io/nats-concepts/jetstream/key-value-store[NATS key-value store]
+:nats-sync-interval: https://docs.nats.io/reference/config/jetstream/sync_interval[NATS `sync_interval`]
+:jepsen-nats: https://jepsen.io/analyses/nats-2.12.1[Jepsen: NATS 2.12.1]
+:celery-redis: https://docs.celeryq.dev/en/stable/_modules/celery/backends/redis.html[Celery Redis result backend]
+:azure-async-reply: https://learn.microsoft.com/azure/architecture/patterns/async-request-reply[Asynchronous Request-Reply pattern]
+:spring-kafka-reply: https://docs.spring.io/spring-kafka/api/org/springframework/kafka/requestreply/ReplyingKafkaTemplate.html[Spring `ReplyingKafkaTemplate`]
+:pulsar-tableview: https://pulsar.apache.org/docs/client-libraries/tableviews/[Pulsar `TableView`]
+:pulsar-functions-state: https://pulsar.apache.org/docs/functions-develop-state[Pulsar Functions state storage]
+:bookkeeper-config: https://bookkeeper.apache.org/docs/reference/config[BookKeeper configuration]
+:confluent-avro: https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/serdes-avro.html[Confluent Avro serializer]
+:nats-schema-registry: https://pkg.go.dev/github.com/codegangsta/schema_registry[NATS schema registry example]
+:avro-ipc: https://avro.apache.org/docs/1.12.0/api/java/org/apache/avro/ipc/package-summary.html[Avro IPC]
+:avro-turf: https://github.com/dasch/avro_turf[`avro_turf`]
+:erlang-gen-server: https://www.erlang.org/doc/apps/stdlib/gen_server.html[Erlang `gen_server`]
+:mnesia: https://www.erlang.org/doc/apps/mnesia/mnesia.html[Mnesia]
+:rabbitmq-rpc: https://www.rabbitmq.com/tutorials/tutorial-six-ruby[RabbitMQ RPC tutorial (Ruby)]
+:oban: https://hexdocs.pm/oban[Oban]
+
+*Date*: {date}
+
+== Problem
+
+Some calls must survive a failure and still give the caller a result.
+Payments and provisioning are examples.
+
+NATS gives two choices, and neither one is enough by itself.
+
+ifdef::env-github[]
+image::diagrams/motivation-problem.svg[Core NATS request and reply compared with a JetStream publish]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-problem,svg]
+....
+include::diagrams/motivation-problem.mmd[]
+....
+endif::[]
+
+* With core NATS, the caller gets the result.
+  If no worker is available, or the caller disconnects, the request or the reply is lost.
+* With JetStream, the request is safe.
+  The caller only learns that the request was stored, not what the handler returned.
+
+== Design
+
+Leopard keeps both halves.
+The request goes to a stream, and the reply goes to a key in a key-value (KV) bucket.
+
+ifdef::env-github[]
+image::diagrams/motivation-design-sequence.svg[Sequence of a durable Leopard request and reply]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-design-sequence,svg]
+....
+include::diagrams/motivation-design-sequence.mmd[]
+....
+endif::[]
+
+* The message ID stops duplicate requests.
+  A redelivered request does not run the handler again.
+* The reply key comes from the subject and the message ID, so the caller knows where to look.
+* The notification wakes the caller.
+  If the caller misses it, the caller reads the key.
+  Any process can read the reply later, for example after a restart.
+
+The decisions are in {adr-durable-replies} and {adr-deterministic-keys}.
+
+=== One System
+
+The request, the reply, and the notification all use one NATS cluster and one connection.
+
+ifdef::env-github[]
+image::diagrams/motivation-one-system.svg[Stream, KV bucket, and notify subject in one NATS cluster]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-one-system,svg]
+....
+include::diagrams/motivation-one-system.mmd[]
+....
+endif::[]
+
+=== Codecs
+
+Leopard does not care how the payload is encoded.
+A codec middleware decodes the request and encodes the reply.
+JSON, Protobuf, and Avro use the same position in the stack.
+
+ifdef::env-github[]
+image::diagrams/motivation-codecs.svg[Codec middleware position around the handler]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-codecs,svg]
+....
+include::diagrams/motivation-codecs.mmd[]
+....
+endif::[]
+
+The codec sets the reply headers that the caller needs to decode the reply.
+The middleware contract is in {adr-middleware}.
+
+== Options Considered
+
+Other systems solve the same problem with more parts.
+
+ifdef::env-github[]
+image::diagrams/motivation-options.svg[Systems that each option needs]
+endif::[]
+ifndef::env-github[]
+[mermaid,motivation-options,svg]
+....
+include::diagrams/motivation-options.mmd[]
+....
+endif::[]
+
+[cols="2,2,3",options="header"]
+|===
+| Option | Durable request | How the caller gets the reply
+
+| Core NATS request and reply
+| No
+| Reply subject. Lost if the caller disconnects.
+
+| Celery, RQ, and similar job queues
+| Yes
+| Result store, keyed by task ID.
+
+| Asynchronous Request-Reply over HTTP
+| Depends on the queue behind the API
+| The caller polls a status endpoint.
+
+| Kafka request and reply
+| Yes
+| A reply topic that the caller reads.
+
+| Kafka and Redis
+| Yes
+| A Redis key.
+
+| Pulsar with `TableView`
+| Yes
+| A compacted topic. Each client reads all keys on the topic.
+
+| Temporal and similar systems
+| Yes
+| Query the workflow result by ID.
+
+| *Leopard*
+| *Yes*
+| *A KV key, with a notification.*
+|===
+
+We found no library that packages durable request and reply on NATS.
+The closest pattern is the Celery result backend.
+
+Leopard is NATS-only by design.
+The stream, the KV bucket, the notification, and service discovery all come from NATS.
+Other languages can use the same primitives through NATS clients.
+
+== Speed and Safety
+
+We did not measure these options.
+
+Leopard writes twice for each call: once for the request and once for the reply.
+The caller does not poll, because the notification wakes it.
+Systems with a second store add a network hop and a second system to operate.
+
+Speed comparisons are only fair when the durability settings are equal.
+By default, JetStream depends on replication in the cluster and syncs to disk every 2 minutes.
+Pulsar storage syncs each write to disk before it acknowledges the write.
+For Leopard in production, use replicated streams and KV buckets (R3).
+
+== Avro
+
+Avro is an encoding, not a transport.
+In Leopard, an Avro codec takes the same position as JSON or Protobuf.
+
+Kafka systems usually keep Avro schemas in a schema registry.
+We found no Avro schema registry that runs on NATS.
+A NATS KV bucket can hold the schemas by ID.
+For Ruby, the `avro_turf` gem encodes and decodes Avro.
+
+[appendix]
+== Legacy Solutions
+
+Erlang/OTP systems use similar parts, and they have used them for a long time.
+
+* `gen_server:call` sends a request and waits for the reply, with a timeout (5 seconds by default).
+* Supervisors restart a failed worker.
+  The caller then retries the request, so the handler must be idempotent.
+* Mnesia keeps results on disk (for durability) and copies them to other nodes.
+  Any node can read a result after a restart.
+* RabbitMQ is written in Erlang.
+  Its RPC pattern sends a durable request with a `reply_to` queue and a `correlation_id`.
+* In Elixir, Oban keeps jobs and their state in a database (PostgreSQL, MySQL, or SQLite).
+
+Leopard uses the same ideas on NATS: timeouts, retries with idempotent handlers, and results that any process can read.
+
+== Sources
+
+* {nats-reqreply}
+* {nats-kv}
+* {nats-sync-interval}
+* {jepsen-nats}
+* {celery-redis}
+* {azure-async-reply}
+* {spring-kafka-reply}
+* {pulsar-tableview}
+* {pulsar-functions-state}
+* {bookkeeper-config}
+* {confluent-avro}
+* {nats-schema-registry}
+* {avro-ipc}
+* {avro-turf}
+* {erlang-gen-server}
+* {mnesia}
+* {rabbitmq-rpc}
+* {oban}

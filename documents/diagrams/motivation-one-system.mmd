@@ -1,0 +1,8 @@
+flowchart LR
+  Client --> NATS
+  subgraph NATS["One NATS cluster"]
+    Stream[(Stream)]
+    KV[(KV bucket)]
+    Notify{{Notify subject}}
+  end
+  NATS --> Worker
