@@ -161,9 +161,9 @@ module Rubyists
       #
       # @return [Object] JSON string or untouched value.
       def encode_server_output(wrapper, value)
-        return value if value.is_a?(String) || !json_content_type?(wrapper)
+        return value if value.is_a?(String) || !json_content_type?(wrapper.reply_headers)
 
-        set_content_type(wrapper, MEDIA_TYPE) if content_type(wrapper).to_s.strip.empty?
+        set_content_type(wrapper, MEDIA_TYPE) if content_type(wrapper.reply_headers).to_s.strip.empty?
         JSON.generate(value)
       end
 

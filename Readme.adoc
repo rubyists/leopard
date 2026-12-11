@@ -1,5 +1,6 @@
 = Leopard NATS ServiceApi Server
 bougyman <me@bougyman.com>
+:revdate: 2026-12-11
 :service-api: https://github.com/rubyists/nats-pure.rb/blob/main/docs/service_api.md[NATS Service API]
 :conventional-commits: https://www.conventionalcommits.org/en/v1.0.0/[Conventional Commits]
 :dry-configurable: https://github.com/dry-rb/dry-configurable[Dry::Configurable]
@@ -230,6 +231,7 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
   case-insensitive `header(env, name)`, `set_header(env, name, value)` (preserving canonical wire
   casing for NATS and Leopard transport headers like `Nats-Msg-Id`), and `delete_header(env, name)`
   helpers across `MessageWrapper`, `Client::Request`, `Client::Response`, and plain hashes
+
 * `Rubyists::Leopard::CodecMiddleware < Rubyists::Leopard::Middleware`: marks wire codec
   middlewares (`.codec? == true`, such as Protobuf, JSON, or MsgPack codecs) and adds
   `content_type(env)`, `set_content_type(env, value)`, and `reject(description, code: '400', data: nil)`
@@ -246,6 +248,14 @@ link:documents/decisions/accepted/middleware-and-codec-contract.adoc[ADR: Middle
   warning; register `use Rubyists::Leopard::JsonMiddleware` (or another `CodecMiddleware` such as
   `leopard-protobuf`) explicitly before `1.0.0`. Register codecs first on servers; middleware
   registered before the codec sees raw bytes in `msg.data`
+
+On server wrappers, `headers` contains the incoming request headers. `reply_headers` starts empty.
+Middleware reads the request with `header(env, name)` and sets reply headers with `set_header(env, name, value)`.
+To change request headers for inner middleware, write `wrapper.headers[...]` directly; `delete_header(env, name)` on a server wrapper only affects `wrapper.headers` (the request), not `wrapper.reply_headers`.
+If an endpoint needs to echo a request header, copy that header to `wrapper.reply_headers` explicitly.
+
+JetStream replies and idempotency records store only allowlisted reply headers.
+Codecs can declare additional names with `.response_headers`. The Protobuf codec declares `Leopard-Protobuf-Class`.
 
 [source,ruby]
 ----

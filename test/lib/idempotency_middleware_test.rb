@@ -167,24 +167,23 @@ class IdempotencyMiddlewareTest < Minitest::Test
     calls, r1, r2, w2 = run_codec_header_replay
     expected_cached = {
       'Content-Type' => 'application/x-protobuf', 'Content-Encoding' => 'gzip',
-      'Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'X-Msgpack-Schema' => 'OrderV2'
+      'Leopard-Protobuf-Class' => 'google.protobuf.Timestamp', 'X-Msgpack-Schema' => 'OrderV2'
     }
 
     assert_equal [1, Success("\x08\x96\x01".b), Success("\x08\x96\x01".b)], [calls, r1, r2]
-    assert_equal expected_cached, @store.records['op-1'][:value]['headers']
-    assert_equal ['google.protobuf.Timestamp', 'gzip', 'OrderV2', 'Bearer BOB', 't2', 'tenant-B', '_INBOX.podB.2', nil, nil],
-      w2.headers.values_at('Leopard-Proto-Type', 'Content-Encoding', 'X-Msgpack-Schema', 'Authorization', 'traceparent',
-        'Leopard-Tenant', 'Leopard-Notify-Subject', 'Set-Cookie', 'X-Debug')
+    assert_equal [expected_cached, expected_cached], [@store.records['op-1'][:value]['headers'], w2.reply_headers]
+    assert_equal ['google.protobuf.Duration', 'Bearer BOB', 't2', 'tenant-B', '_INBOX.podB.2'],
+      w2.headers.values_at('Leopard-Protobuf-Class', 'Authorization', 'traceparent', 'Leopard-Tenant', 'Leopard-Notify-Subject')
   end
 
-  def test_replay_preserves_retry_allowlisted_header_when_cache_has_no_replacement
-    w1 = Struct.new(:msg_id, :data, :metadata, :raw, :headers).new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1' })
-    w2 = Struct.new(:msg_id, :data, :metadata, :raw, :headers)
-      .new('ct-1', '', nil, Object.new, { 'Nats-Msg-Id' => 'ct-1', 'Content-Type' => 'application/json' })
+  def test_replay_keeps_request_content_type_out_of_the_reply
+    headers = { 'Nats-Msg-Id' => 'ct-1', 'Content-Type' => 'application/json' }
+    w1, w2 = Array.new(2) { Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('', headers.dup)) }
     app = build_middleware { |_| Success('ok') }
     [w1, w2].each { |w| app.call(w) }
 
     assert_equal 'application/json', w2.headers['Content-Type']
+    assert_empty w2.reply_headers
   end
 
   private
@@ -204,18 +203,19 @@ class IdempotencyMiddlewareTest < Minitest::Test
   def codec_wrapper(msg_id, notify_subject, auth, trace, tenant)
     hdrs = {
       'Nats-Msg-Id' => msg_id, 'Leopard-Notify-Subject' => notify_subject, 'Authorization' => auth, 'traceparent' => trace,
-      'Leopard-Tenant' => tenant, 'Content-Type' => 'application/x-protobuf', 'Leopard-Proto-Type' => 'google.protobuf.Duration'
+      'Leopard-Tenant' => tenant, 'Content-Type' => 'application/x-protobuf', 'Leopard-Protobuf-Class' => 'google.protobuf.Duration'
     }
-    Struct.new(:msg_id, :data, :metadata, :raw, :headers).new(msg_id, '', nil, Object.new, hdrs)
+    Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('', hdrs))
   end
 end
 
 class DeclaredHeaderTestCodec < Rubyists::Leopard::CodecMiddleware
-  def self.response_headers = %w[X-Msgpack-Schema]
+  def self.response_headers = %w[X-Msgpack-Schema Leopard-Protobuf-Class]
 
   def call(wrapper)
     @app.call(wrapper).fmap do |bytes|
-      wrapper.headers.merge!('Leopard-Proto-Type' => 'google.protobuf.Timestamp', 'Content-Encoding' => 'gzip',
+      wrapper.reply_headers.merge!('Leopard-Protobuf-Class' => 'google.protobuf.Timestamp', 'Content-Encoding' => 'gzip',
+        'Content-Type' => 'application/x-protobuf',
         'X-Msgpack-Schema' => 'OrderV2', 'Set-Cookie' => 'session=ALICE', 'X-Debug' => '1')
       bytes
     end

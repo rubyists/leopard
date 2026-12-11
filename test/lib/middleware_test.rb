@@ -10,6 +10,12 @@ require Rubyists::Leopard.libroot / 'leopard/nats_api_server'
 require Rubyists::Leopard.libroot / 'leopard/message_wrapper'
 
 class HeaderInspectingMiddleware < Rubyists::Leopard::Middleware
+  def self.result_headers(env)
+    return env.reply_headers if env.respond_to?(:reply_headers)
+
+    env.is_a?(Hash) ? env : env.headers
+  end
+
   def call(env)
     prior = header(env, 'X-Trace-Id')
     set_header(env, 'X-Trace-Id', options.fetch(:trace_id, 'trace-1'))
@@ -53,13 +59,57 @@ class DuckTypedCodecMiddleware
   def call(env) = @app.call(env)
 end
 
+class ReplyWriteProbeMiddleware < Rubyists::Leopard::Middleware
+  def call(env)
+    set_header(env, 'Leopard-Tenant', 'acme')
+    set_header(env, 'X-Debug', '1')
+    deleted = delete_header(env, 'X-Debug')
+    Success(deleted:, seen_after_set: header(env, 'Leopard-Tenant'), inner: @app.call(env).value!)
+  end
+end
+
+class RequestReadProbeMiddleware < Rubyists::Leopard::Middleware
+  def call(env) = Success(header(env, 'Leopard-Tenant'))
+end
+
 class PlainDuckMiddleware
   def initialize(app) = (@app = app)
   def call(env) = @app.call(env)
 end
 
+module MiddlewarePrototypeTestHelpers
+  private
+
+  def build_non_codec_stacks
+    server = Class.new { include Rubyists::Leopard::NatsApiServer }
+    server.use(Rubyists::Leopard::IdempotencyMiddleware)
+    server.use(PlainDuckMiddleware)
+    [server, Rubyists::Leopard::Client.new(client: Object.new).use(PlainDuckMiddleware)]
+  end
+
+  def codec_stack_flags(server, client)
+    [server.middleware, client.middleware].map { |stack| Rubyists::Leopard::Middleware.codec_registered?(stack) }
+  end
+
+  def run_header_checks
+    app = HeaderInspectingMiddleware.new(->(env) { Success(HeaderInspectingMiddleware.result_headers(env)) }, trace_id: 'new')
+    outcomes = sample_header_envs.map { |env| app.call(env).value! }
+    [outcomes.map { _1[:prior] }, outcomes.first(2).map { _1[:removed] }, outcomes.map { _1[:next] }]
+  end
+
+  def sample_header_envs
+    [
+      Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', { 'x-trace-id' => 'old', 'x-drop-me' => 'gone' })),
+      Rubyists::Leopard::Client::Request.new(subject: 's', headers: { 'X-TRACE-ID' => 'req-old', 'X-Drop-Me' => 'r' }),
+      Rubyists::Leopard::Client::Response.new(data: {}, headers: { 'x-trace-id' => 'res-old' }),
+      { 'x-trace-id' => 'h-old' },
+    ]
+  end
+end
+
 class MiddlewarePrototypeTest < Minitest::Test
   include Dry::Monads[:result]
+  include MiddlewarePrototypeTestHelpers
 
   def test_codec_role_detection_covers_prototypes_and_duck_typed_classes
     mod = Rubyists::Leopard
@@ -95,7 +145,8 @@ class MiddlewarePrototypeTest < Minitest::Test
 
     result = alpha.call(wrapper)
 
-    assert_equal [Success('beta_out:beta:bytes'), { 'Content-Type' => 'application/x-beta' }], [result, wrapper.headers]
+    assert_equal [Success('beta_out:beta:bytes'), { 'Content-Type' => 'application/x-beta' }], [result, wrapper.reply_headers]
+    assert_equal({ 'content-type' => 'application/x-beta' }, wrapper.headers)
   end
 
   def test_idempotency_middleware_inherits_from_middleware_and_standalone_require_works
@@ -114,9 +165,9 @@ class MiddlewarePrototypeTest < Minitest::Test
     wrapper = Rubyists::Leopard::MessageWrapper.new(raw)
     TransportHeaderRewriterMiddleware.new(->(w) { Success(w) }).call(wrapper)
 
-    assert_equal 'ord-42', wrapper.msg_id
+    assert_equal({ 'Nats-Msg-Id' => 'ord-42' }, wrapper.headers)
     assert_equal({ 'Nats-Msg-Id' => 'ord-42', 'Nats-Expected-Stream' => 'ORDERS',
-                   'Leopard-Reply-Key' => 'orders.charge.ord-1' }, wrapper.headers)
+                   'Leopard-Reply-Key' => 'orders.charge.ord-1' }, wrapper.reply_headers)
   end
 
   def test_codec_reject_returns_terminal_structured_failure
@@ -142,11 +193,20 @@ class MiddlewarePrototypeTest < Minitest::Test
   def test_exact_response_header_allowlist_rejects_unlisted_leopard_headers_and_collects_codec_declarations
     mw = Rubyists::Leopard::Middleware
     chain = DuckTypedCodecMiddleware.new(SampleCodecMiddleware.new(->(e) { e }, media_type: 'application/x-beta', tag: 'beta'))
-    flags = %w[Content-Type Leopard-Proto-Type Leopard-Tenant Leopard-Request-Id].map { |name| mw.safe_response_header?(name) }
+    flags = %w[Content-Type Leopard-Proto-Type Leopard-Protobuf-Class Leopard-Tenant].map { |name| mw.safe_response_header?(name) }
 
-    assert_equal [true, true, false, false], flags
+    assert_equal [true, false, false, false], flags
     assert_equal %w[x-duck-schema x-sample-schema], mw.declared_response_headers([[DuckTypedCodecMiddleware], [SampleCodecMiddleware]])
     assert_equal %w[x-duck-schema x-sample-schema], mw.declared_response_headers(chain)
+  end
+
+  def test_server_wrapper_header_helper_split_between_request_and_reply_headers
+    wrapper = Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', { 'X-Req' => '1' }))
+    outcome = ReplyWriteProbeMiddleware.new(RequestReadProbeMiddleware.new(->(_) { Success(:ok) })).call(wrapper).value!
+
+    assert_equal({ deleted: nil, seen_after_set: nil, inner: nil }, outcome)
+    assert_equal({ 'Leopard-Tenant' => 'acme', 'X-Debug' => '1' }, wrapper.reply_headers)
+    assert_equal({ 'X-Req' => '1' }, wrapper.headers)
   end
 
   def test_non_hash_headers_logs_warning_and_returns_nil
@@ -158,33 +218,5 @@ class MiddlewarePrototypeTest < Minitest::Test
     Rubyists::Leopard.stub(:logger, fake_logger) { mw.call(env) }
 
     assert_match(/Ignoring non-Hash headers \(Array\)/, warnings.first)
-  end
-
-  private
-
-  def build_non_codec_stacks
-    server = Class.new { include Rubyists::Leopard::NatsApiServer }
-    server.use(Rubyists::Leopard::IdempotencyMiddleware)
-    server.use(PlainDuckMiddleware)
-    [server, Rubyists::Leopard::Client.new(client: Object.new).use(PlainDuckMiddleware)]
-  end
-
-  def codec_stack_flags(server, client)
-    [server.middleware, client.middleware].map { |stack| Rubyists::Leopard::Middleware.codec_registered?(stack) }
-  end
-
-  def run_header_checks
-    app = HeaderInspectingMiddleware.new(->(e) { Success(e.is_a?(Hash) ? e : e.headers) }, trace_id: 'new')
-    outcomes = sample_header_envs.map { |env| app.call(env).value! }
-    [outcomes.map { _1[:prior] }, outcomes.first(2).map { _1[:removed] }, outcomes.map { _1[:next] }]
-  end
-
-  def sample_header_envs
-    [
-      Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new('{}', { 'x-trace-id' => 'old', 'x-drop-me' => 'gone' })),
-      Rubyists::Leopard::Client::Request.new(subject: 's', headers: { 'X-TRACE-ID' => 'req-old', 'X-Drop-Me' => 'r' }),
-      Rubyists::Leopard::Client::Response.new(data: {}, headers: { 'x-trace-id' => 'res-old' }),
-      { 'x-trace-id' => 'h-old' },
-    ]
   end
 end

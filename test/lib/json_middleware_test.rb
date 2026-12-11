@@ -41,17 +41,19 @@ class JsonMiddlewareServerTest < Minitest::Test
 
     result = mw.call(wrapper)
 
-    assert_equal [Success('{"received":42}'), 'application/json'], [result, wrapper.headers['Content-Type']]
+    assert_equal [Success('{"received":42}'), 'application/json', {}], [result, wrapper.reply_headers['Content-Type'], wrapper.headers]
   end
 
-  def test_server_supports_symbolize_names_and_preserves_string_results_and_custom_json_media_type
+  def test_server_supports_symbolize_names_and_preserves_explicit_reply_media_type
     wrapper = build_wrapper('{"id":7}', { 'Content-Type' => 'application/vnd.api+json' })
+    wrapper.reply_headers['content-type'] = 'application/vnd.example+json'
     seen = nil
-    mw = Rubyists::Leopard::JsonMiddleware.new(->(w) { (seen = w.data) && Success('plain-ok') }, symbolize_names: true)
+    mw = Rubyists::Leopard::JsonMiddleware.new(->(w) { (seen = w.data) && Success(ok: true) }, symbolize_names: true)
 
     result = mw.call(wrapper)
 
-    assert_equal [{ id: 7 }, Success('plain-ok'), 'application/vnd.api+json'], [seen, result, wrapper.headers['Content-Type']]
+    assert_equal [{ id: 7 }, Success('{"ok":true}'), { 'content-type' => 'application/vnd.example+json' }],
+      [seen, result, wrapper.reply_headers]
   end
 
   def test_server_passes_invalid_json_through_leniently_and_rejects_terminally_when_strict
@@ -69,13 +71,14 @@ class JsonMiddlewareServerTest < Minitest::Test
 
     assert_equal Success(binary), mw.call(wrapper)
     assert_equal 'application/x-protobuf', wrapper.headers['Content-Type']
+    assert_empty wrapper.reply_headers
   end
 
   def test_server_encodes_json_response_after_binary_upload_request
     binary = "\x89PNG\r\n".b
     wrapper = build_wrapper(binary, { 'Content-Type' => 'application/octet-stream' })
     handler = lambda do |w|
-      w.headers['Content-Type'] = 'application/json'
+      w.reply_headers['Content-Type'] = 'application/json'
       Success(bytes: w.data.bytesize)
     end
 
@@ -102,17 +105,18 @@ class JsonMiddlewareServerTest < Minitest::Test
 
   def run_text_plain_server_hash_reply
     replied = nil
-    raw = Struct.new(:data, :header).new('hi', { 'Content-Type' => 'text/plain' })
-    raw.define_singleton_method(:respond_with_error) { |payload| replied = payload }
-    wrapper = Rubyists::Leopard::MessageWrapper.new(raw)
+    wrapper = build_wrapper('hi', { 'Content-Type' => 'text/plain' }, reply_headers: { 'Content-Type' => 'text/plain' })
+    wrapper.raw.define_singleton_method(:respond_with_error) { |payload| replied = payload }
     result = Rubyists::Leopard::JsonMiddleware.new(->(_) { Success(a: 1) }).call(wrapper)
     Rubyists::Leopard::NatsRequestReplyCallbacks.new(logger: Object.new, failure_log_policy: ->(_) {}).callbacks[:on_success]
       .call(wrapper, result)
     replied
   end
 
-  def build_wrapper(body, headers = {})
-    Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new(body, headers))
+  def build_wrapper(body, headers = {}, reply_headers: {})
+    Rubyists::Leopard::MessageWrapper.new(Struct.new(:data, :header).new(body, headers)).tap do |wrapper|
+      wrapper.reply_headers.merge!(reply_headers)
+    end
   end
 end
 

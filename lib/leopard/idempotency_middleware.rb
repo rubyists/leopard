@@ -221,7 +221,7 @@ module Rubyists
       #
       # @return [Hash]
       def completed_record(value, wrapper)
-        raw_hdrs = headers_for(wrapper)
+        raw_hdrs = wrapper.reply_headers if wrapper.respond_to?(:reply_headers)
         hdrs = raw_hdrs ? { 'headers' => Middleware.filter_safe_response_headers(raw_hdrs, extra: @extra_headers) } : {}
         { 'status' => 'completed', 'completed_at' => @clock.call, 'result' => value, **hdrs }
       end
@@ -233,10 +233,9 @@ module Rubyists
       #
       # @return [void]
       def restore_response_headers(wrapper, cached_headers)
-        hdrs = headers_for(wrapper)
-        return unless hdrs && cached_headers.is_a?(Hash)
+        return unless wrapper.respond_to?(:reply_headers) && cached_headers.is_a?(Hash)
 
-        cached_headers.each { |k, v| set_header(hdrs, k, v) if Middleware.safe_response_header?(k, extra: @extra_headers) }
+        cached_headers.each { |k, v| set_header(wrapper, k, v) if Middleware.safe_response_header?(k, extra: @extra_headers) }
       end
 
       # Validates the configured missing-key policy.
