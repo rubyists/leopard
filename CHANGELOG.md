@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/rubyists/leopard/compare/v0.4.0...v0.4.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* separate reply_headers from request headers and drop Leopard-Proto-Type (CRY-77) ([#81](https://github.com/rubyists/leopard/issues/81)) ([23e1e63](https://github.com/rubyists/leopard/commit/23e1e63c0e9fe6ffed9186af08edfb2ce911156f)), closes [#80](https://github.com/rubyists/leopard/issues/80)
+
 ## [0.4.0](https://github.com/rubyists/leopard/compare/v0.3.1...v0.4.0) (2026-12-10)
 
 
